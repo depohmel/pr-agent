@@ -51,6 +51,7 @@ COMMENT_OVERRIDABLE_KEYS = {
         "large_patch_policy", "log_level", "max_commits_tokens", "max_description_tokens",
         "max_extra_lines_before_dynamic_context", "max_model_tokens", "max_output_tokens",
         "max_webhook_request_body_bytes", "model", "model_token_count_estimate_factor",
+        "nemotron_reasoning_models", "nemotron_reasoning_trigger",
         "no_temperature_models", "output_run_cost", "output_run_details", "patch_extension_skip_types",
         "patch_extra_lines_after", "patch_extra_lines_before", "per_directory_settings_max_files",
         "per_directory_settings_max_tree_pages", "persistent_inline_comments", "propagate_command_errors",

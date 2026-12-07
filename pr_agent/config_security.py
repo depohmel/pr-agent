@@ -231,6 +231,9 @@ CLI_HOST_ONLY_KEYS_BY_SECTION = {
     # A commenter must not choose which host file the structural-reach row reads, or turn on quoting of CI output.
     "pr_reviewer": frozenset({
         "enable_large_pr_chunking",
+        # A formal GitHub review (APPROVE / REQUEST_CHANGES) is an automated,
+        # high-consequence action; a PR commenter must not switch it on.
+        "enable_review_gate",
         "enable_risk_checks",
         "extra_risky_shapes",
         "max_changed_lines",
