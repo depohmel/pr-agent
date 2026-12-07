@@ -371,7 +371,7 @@ jobs:
           fi
 
       - name: Run sponsored PR-Agent
-        if: steps.authorize.outputs.allowed == 'true' && steps.sponsored-key.outputs.available == 'true'
+        if: needs.prepare_review.outputs.allowed == 'true' && steps.sponsored-key.outputs.available == 'true'
         uses: docker://pragent/pr-agent:github_action
         with:
           entrypoint: /bin/sh
