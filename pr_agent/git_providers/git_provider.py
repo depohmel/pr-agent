@@ -1,29 +1,34 @@
 import base64
-import json
+import hashlib
 import os
 import re
 import shutil
 import subprocess
 import time
 from abc import ABC, abstractmethod
+from collections import Counter
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from functools import wraps
 from typing import Any
 from urllib.parse import urlsplit
 
+from starlette_context import context
+
 from pr_agent.algo.comment_identity import (
     PRCommandNoticeIdentity,
+    PRDescriptionHeader,
+    PRDescriptionIdentity,
     add_pr_review_identity,
     comment_carries_other_identity,
     comment_matches_identity,
     render_hidden_marker,
 )
-from pr_agent.algo.inline_comment_dedup import strip_markers
+from pr_agent.algo.i18n import t
 from pr_agent.algo.language_handler import build_language_file_matcher, numeric_languages
 from pr_agent.algo.types import FilePatchInfo
-from pr_agent.algo.utils import Range, process_description
-from pr_agent.config_loader import get_settings
+from pr_agent.algo.utils import process_description
+from pr_agent.config_loader import get_bot_display_name, get_settings
 from pr_agent.log import get_logger
 
 
@@ -49,12 +54,36 @@ def get_config_branch() -> str:
     return settings_branch or env_branch
 
 
+def format_persistent_update_header(name: str, commit: str) -> str:
+    """Return the `#### (... updated until commit ...)` line placed after a persistent comment's identity."""
+    if name == "review":
+        text = t("review.updated_until_commit", commit=commit)
+    else:
+        text = f"{name.capitalize()} updated until commit {commit}"
+    return f"#### ({text})\n"
+
+
+def format_persistent_update_notice(name: str, comment_url: str, commit: str) -> str:
+    """Return the comment announcing that a persistent comment now covers the latest commit."""
+    if name == "review":
+        link = f"**[{t('review.persistent_link')}]({comment_url})**"
+        return t("review.persistent_updated", link=link, commit=commit)
+    return f"**[Persistent {name}]({comment_url})** updated to latest commit {commit}"
+
+
 MAX_FILES_ALLOWED_FULL = 50
 
-DEFAULT_DISCUSSION_CONTEXT_CHARS = 24000
 DISCUSSION_CONTEXT_MAX_REPLIES = 10
-DISCUSSION_CONTEXT_MAX_THREADS = 50
 DISCUSSION_CONTEXT_MAX_MESSAGE_CHARS = 750
+
+# The /describe sections GitProvider.limit_description_characters drops, in this order, and the note it ends a
+# body with when it still has to cut the text.
+_DESCRIBE_USAGE_GUIDE = "<details> <summary><strong>✨ Describe command usage guide:</strong></summary><hr>"
+_FILE_WALKTHROUGH_OPENERS = tuple(
+    f"<details{status}> <summary><h3> {PRDescriptionHeader.FILE_WALKTHROUGH.value}</h3></summary>"
+    for status in ("", " open")
+)
+_DESCRIPTION_TRUNCATED = " ... (description truncated due to length limit)"
 
 
 @dataclass
@@ -80,44 +109,44 @@ class CodeSuggestionThread:
                 if isinstance(message, str) and message.strip()]
 
 
-def _discussion_context_budget() -> int:
-    value = get_settings().get("pr_code_suggestions.max_discussion_context_chars", DEFAULT_DISCUSSION_CONTEXT_CHARS)
-    try:
-        return int(value)
-    except (TypeError, ValueError, OverflowError):
-        get_logger().warning(f"Invalid pr_code_suggestions.max_discussion_context_chars: {value!r}")
-        return DEFAULT_DISCUSSION_CONTEXT_CHARS
-
-
 class IncompleteProviderPullRequestFilesError(RuntimeError):
     """Provider-neutral base for incomplete-file failures with public notices."""
 
     notice: str
     notice_marker: str
+    notice_template: str
+
+    def __init__(self, *args):
+        super().__init__(*args)
+        notice_template = getattr(self, "notice_template", None)
+        if notice_template is not None:
+            self.notice = notice_template.format(bot_name=get_bot_display_name())
 
 
 class IncompletePullRequestFilesError(IncompleteProviderPullRequestFilesError):
     """Represent an incomplete or inconsistent GitHub pull-request file set."""
 
-    notice = (
-        "## PR-Agent command was not run\n\n"
-        "GitHub returned an incomplete or inconsistent changed-file set for this pull request, so PR-Agent stopped "
+    notice_template = (
+        "## {bot_name} command was not run\n\n"
+        "GitHub returned an incomplete or inconsistent changed-file set for this pull request, so {bot_name} stopped "
         "instead of analyzing only part of it.\n\n"
         "GitHub limits changed-file responses to 3,000 files. If this pull request changes more than 3,000 files, "
         "split it into smaller pull requests and run the command again. Otherwise, retry the command."
     )
-    notice_marker = "<!-- pr-agent:github-incomplete-files -->"
+    notice = notice_template.format(bot_name="PR-Agent")
+    notice_marker = PRCommandNoticeIdentity.INCOMPLETE_GITHUB_FILES.value
 
 
 class IncompleteBitbucketPullRequestFilesError(IncompleteProviderPullRequestFilesError):
     """Represent Bitbucket aggregate patches that cannot align with its changed-file inventory."""
 
-    notice = (
-        "## PR-Agent command was not run\n\n"
-        "Bitbucket returned an incomplete or inconsistent pull-request diff, so PR-Agent stopped "
+    notice_template = (
+        "## {bot_name} command was not run\n\n"
+        "Bitbucket returned an incomplete or inconsistent pull-request diff, so {bot_name} stopped "
         "instead of treating it as an empty change.\n\n"
         "Retry the command and check the pull request's diff in Bitbucket if the problem persists."
     )
+    notice = notice_template.format(bot_name="PR-Agent")
     notice_marker = PRCommandNoticeIdentity.INCOMPLETE_BITBUCKET_FILES.value
 
 
@@ -145,7 +174,7 @@ _CREDENTIAL_ASSIGNMENT_RE = re.compile(
     r"(?i)((?<![a-z0-9])(?:aws_secret_access_key|aws_session_token|aws_access_key_id|"
     r"secretaccesskey|sessiontoken|accesskeyid|github_token|gitlab_token|ci_job_token|openai_key|openai_api_key|"
     r"user_token|personal_access_token|bearer_token|basic_token|api_token|api_key|pat|client_secret|"
-    r"webhook_secret|shared_secret|webhook_password)\b[\"']?[ \t]*[:=][ \t]*)"
+    r"webhook_secret|shared_secret|webhook_password|password|passwd|secret|token)\b[\"']?[ \t]*[:=][ \t]*)"
     r"(\"(?:\\[^\r\n]|[^\"\\\r\n])*(?:\"|\\?(?=[\r\n]|\Z))|"
     r"'(?:\\[^\r\n]|[^'\\\r\n])*(?:'|\\?(?=[\r\n]|\Z))|[^\s\"']+)"
 )
@@ -160,6 +189,11 @@ _ANTHROPIC_KEY_RE = re.compile(r"\bsk-ant-[A-Za-z0-9_-]{32,255}\b")
 _OPENAI_KEY_RE = re.compile(r"\bsk-(?:proj|svcacct|admin)-[A-Za-z0-9_-]{32,255}\b|\bsk-[A-Za-z0-9]{40,255}\b")
 _GOOGLE_API_KEY_RE = re.compile(r"\bAIza[A-Za-z0-9_-]{32,42}(?![A-Za-z0-9_-])")
 _SLACK_TOKEN_RE = re.compile(r"\bxox[a-z]-[0-9A-Za-z-]{10,255}\b|\bxapp-[0-9A-Za-z-]{10,255}\b")
+# Consume the full Stripe payload without backtracking when key lengths vary.
+_STRIPE_KEY_RE = re.compile(r"\b[rs]k_(?:live|test)_[A-Za-z0-9]{24,}+(?![A-Za-z0-9_])")
+# Twilio SK values are API key SIDs, not their unprefixed secrets.
+_TWILIO_API_KEY_SID_RE = re.compile(r"\bSK[0-9a-fA-F]{32}(?![A-Za-z0-9_])")
+_SENDGRID_API_KEY_RE = re.compile(r"\bSG\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]{43}(?![A-Za-z0-9_-])")
 
 
 # The reaction PR-Agent has always added when it picks a comment command up. Used as the
@@ -196,6 +230,8 @@ def redact_credentials(text, *, redaction_counts: dict[str, int] | None = None) 
         ("url_userinfo", _URL_USERINFO_RE, lambda m: m.group("scheme")),
         ("authorization_header", _AUTH_HEADER_RE, lambda m: m.group(1) + "<redacted>"),
         ("credential_assignment", _CREDENTIAL_ASSIGNMENT_RE, _redact_credential_assignment),
+        # Match the whole SendGrid key before bare-token patterns can match inside it.
+        ("sendgrid_api_key", _SENDGRID_API_KEY_RE, "<redacted>"),
         ("gitlab_token", _GITLAB_TOKEN_RE, "<redacted>"),
         ("aws_access_key", _AWS_ACCESS_KEY_RE, "<redacted>"),
         ("github_token", _GITHUB_TOKEN_RE, "<redacted>"),
@@ -204,6 +240,8 @@ def redact_credentials(text, *, redaction_counts: dict[str, int] | None = None) 
         ("openai_key", _OPENAI_KEY_RE, "<redacted>"),
         ("google_api_key", _GOOGLE_API_KEY_RE, "<redacted>"),
         ("slack_token", _SLACK_TOKEN_RE, "<redacted>"),
+        ("stripe_key", _STRIPE_KEY_RE, "<redacted>"),
+        ("twilio_api_key_sid", _TWILIO_API_KEY_SID_RE, "<redacted>"),
     ):
         count = 0
 
@@ -340,7 +378,16 @@ def get_git_ssl_env() -> dict[str, str]:
     return returned_env
 
 
+def _is_line_number(value) -> bool:
+    # bool is an int subclass; a string or float would fail the comparisons or
+    # break slicing in the providers that apply suggestions themselves.
+    return isinstance(value, int) and not isinstance(value, bool)
+
+
 class GitProvider(ABC):
+    # Keep manual-command reuse opt-in because providers can retain PR revision state.
+    reuse_for_manual_command = False
+
     def get_request_policy_metadata(self, required_fields: set[str]) -> dict:
         """Return policy fields; None means unknown, empty values mean not applicable.
 
@@ -355,16 +402,28 @@ class GitProvider(ABC):
         pass
 
     def reset_diff_cache_for_command(self) -> None:
-        """Reset diff state that should not survive an automatic command boundary."""
-        if getattr(self, "diff_files", None) == []:
-            self.diff_files = None
+        """Reset diff state that should not survive an automatic command boundary.
 
-    def supports_incremental_kind(self, kind: str) -> bool:
-        """Whether `get_incremental_commits()` can scope an incremental run to `kind`
-        (e.g. "suggestions" for `/improve -i`). Providers implementing kind-aware
-        incremental anchoring override this; the default is no support, so tools
-        fall back to a full run."""
-        return False
+        A completed diff belongs to the command that computed it: the next command in
+        the loop may run under a different scope (a full run after an incremental one,
+        different ignore rules), so reset unconditionally rather than only when the
+        cached diff is empty. Resets the incremental anchor too, and the request-scoped
+        diff cache some providers keep in the starlette context. #3724 introduced this
+        for GitHub; the semantics live here so every provider inherits them. Drop the
+        latest commit URL too, so the next command can see newly pushed commits.
+        """
+        self._command_provider_stale = True
+        self.diff_files = None
+        self._latest_commit_url = None
+        if getattr(self, "incremental", None) is not None:
+            self.incremental = IncrementalPR(False)
+        if hasattr(self, "_incremental_unfiltered_files"):
+            self._incremental_unfiltered_files = None
+        if hasattr(self, "unreviewed_rename_sources"):
+            self.unreviewed_rename_sources = []
+        if context.exists():
+            context.pop("diff_files", None)
+
 
     def supports_code_suggestions_artifact(self) -> bool:
         """Return whether `publish_code_suggestions()` writes a standalone output artifact."""
@@ -391,46 +450,10 @@ class GitProvider(ABC):
         """
         return self.publish_code_suggestions(code_suggestions)
 
-    def supports_code_suggestion_state(self) -> bool:
-        return False
-
-    def get_code_suggestion_thread_context(self) -> str:
-        """Return prior code-suggestion threads as a JSON block for the /improve prompt.
-
-        Threads come newest first from `_iter_code_suggestion_threads()`. The block stays within
-        `pr_code_suggestions.max_discussion_context_chars` (0 disables it) and is empty when no thread fits.
-        """
-        budget = _discussion_context_budget()
-        if budget <= 0:
-            return ""
-        discussions, context = [], ""
-        for thread in self._iter_code_suggestion_threads():
-            if thread.authored_by_agent is False:
-                continue
-            replies = thread.text_replies()
-            discussion = {
-                "thread_id": thread.thread_id,
-                "status": thread.status,
-                "file": thread.file,
-                "start_line": thread.start_line,
-                "end_line": thread.end_line,
-                "suggestion": strip_markers(thread.suggestion).strip()[:DISCUSSION_CONTEXT_MAX_MESSAGE_CHARS],
-                "replies": [{"author": author or "Unknown", "message": message[:DISCUSSION_CONTEXT_MAX_MESSAGE_CHARS]}
-                            for author, message in replies[-DISCUSSION_CONTEXT_MAX_REPLIES:]],
-            }
-            candidate = json.dumps(discussions + [discussion], ensure_ascii=False, indent=2)
-            if len(candidate) > budget:
-                break
-            discussions.append(discussion)
-            context = candidate
-            if len(discussions) >= DISCUSSION_CONTEXT_MAX_THREADS:
-                break
-        return context
 
     def _iter_code_suggestion_threads(self) -> Iterator[CodeSuggestionThread]:
-        """Yield prior code-suggestion threads, newest first. Providers with suggestion state override this.
+        """Yield review threads, newest first. Providers with thread state override this.
 
-        Inline /review key-issue threads carry the same dedup marker, so a provider may yield them too;
         /review reads them to learn which findings a human resolved."""
         return iter(())
 
@@ -438,7 +461,6 @@ class GitProvider(ABC):
         """Yield review threads with eligible dismissals reported as `resolved`.
 
         Default to the existing iterator so GitLab and unsupported providers keep their behavior.
-        Providers may override this without expanding the /improve discussion context.
         """
         return self._iter_code_suggestion_threads()
 
@@ -452,21 +474,18 @@ class GitProvider(ABC):
         """Whether a published comment renders command checkboxes as checkboxes.
 
         Providers that render `- [ ]` as a tickable box override this; the default is no
-        support, so tools render commands as text instead."""
+        support, so commands render commands as text instead."""
         return False
 
-    def supports_pr_chat(self) -> bool:
-        """Whether this provider is compatible with the linked PR-Agent browser-extension chat experience."""
-        return False
 
     @classmethod
     def supports_issue_indexing(cls) -> bool:
         """Whether `/similar_issue` can read and index this provider's issues.
 
-        Declared on the class rather than on an instance because the tool consults it before
+        Declared on the class rather than on an instance because the command consults it before
         constructing a provider: `PRSimilarIssue` needs to know whether to build one at all.
         The indexing path relies on issue listing, issue bodies and issue comments, so a
-        provider that exposes those overrides this; the default is no support, so the tool
+        provider that exposes those overrides this; the default is no support, so the command
         reports the command as unsupported instead of failing part-way through.
         """
         return False
@@ -492,7 +511,7 @@ class GitProvider(ABC):
     def supports_markdown_tables(self) -> bool:
         """Whether comments render pipe-table markdown.
 
-        Only consulted for providers without `gfm_markdown`, so that tools can degrade to
+        Only consulted for providers without `gfm_markdown`, so that commands can degrade to
         a plain table instead of refusing to render. Providers that render Markdown tables
         but not GitHub-flavored markdown override this."""
         return False
@@ -630,6 +649,10 @@ class GitProvider(ABC):
         """
         return self.get_files()
 
+    def get_verdict_diff_files(self) -> list | None:
+        """Return full, unfiltered diff details when a provider can guarantee completeness."""
+        return None
+
     @abstractmethod
     def get_diff_files(self) -> list[FilePatchInfo]:
         pass
@@ -640,6 +663,12 @@ class GitProvider(ABC):
 
     def get_incremental_commits(self, is_incremental) -> None:
         return None
+
+    def get_pr_commits(self) -> list["PRCommit"] | None:
+        return None
+
+    def set_commit_review_scope(self, commit: "PRCommit", incremental: "IncrementalPR") -> str | None:
+        raise NotImplementedError
 
     @abstractmethod
     def publish_description(self, pr_title: str, pr_body: str) -> None:
@@ -652,6 +681,25 @@ class GitProvider(ABC):
         # and update only the description. Implementations must not write the
         # title in that case.
         pass
+
+    def validate_description_json_path(self, path: str) -> None:
+        """Reject a JSON destination that conflicts with a provider's description file, if any."""
+        return None
+
+    def publish_description_comment(self, body: str, *, persistent: bool) -> None:
+        if persistent:
+            self.publish_persistent_comment(
+                body,
+                initial_header="## Title",
+                update_header=True,
+                name="describe",
+                final_update_message=False,
+                identity_marker=PRDescriptionIdentity.PERSISTENT.value,
+                legacy_initial_header="## Title",
+                require_agent_authorship=True,
+            )
+        else:
+            self.publish_comment(body)
 
     def publish_code_suggestions(self, code_suggestions: list) -> bool:
         """Publish code suggestions through provider-specific preparation and payload hooks."""
@@ -682,14 +730,18 @@ class GitProvider(ABC):
         return suggestion
 
     def _is_valid_code_suggestion(self, suggestion: dict) -> bool:
-        relevant_lines_start = suggestion["relevant_lines_start"]
-        relevant_lines_end = suggestion["relevant_lines_end"]
-        if not relevant_lines_start or relevant_lines_start == -1:
+        # .get(): Gitea and CodeCommit anchor on the start line alone, so their
+        # suggestions may carry no end line.
+        relevant_lines_start = suggestion.get("relevant_lines_start")
+        relevant_lines_end = suggestion.get("relevant_lines_end")
+        if not _is_line_number(relevant_lines_start) or relevant_lines_start < 1:
             self._log_invalid_code_suggestion(
                 f"Failed to publish code suggestion, relevant_lines_start is {relevant_lines_start}"
             )
             return False
-        if relevant_lines_end < relevant_lines_start:
+        if relevant_lines_end is not None and (
+            not _is_line_number(relevant_lines_end) or relevant_lines_end < relevant_lines_start
+        ):
             self._log_invalid_code_suggestion(
                 f"Failed to publish code suggestion, relevant_lines_end is {relevant_lines_end} and "
                 f"relevant_lines_start is {relevant_lines_start}"
@@ -709,6 +761,32 @@ class GitProvider(ABC):
     @abstractmethod
     def get_languages(self):
         pass
+
+    @staticmethod
+    def _language_percentages(paths: Iterable[str]) -> dict[str, float]:
+        """Return {language name: percentage} over the recognised files in `paths`.
+
+        Keys are language NAMES (e.g. "Python"), not raw extensions: the consumer
+        sort_files_by_main_languages() maps each name back to its extensions, so
+        returning extensions ("py") silently drops every file into the "Other"
+        bucket and defeats the hunk prioritisation this exists for. The shared
+        configured filename matcher applies the same full-filename,
+        multipart-extension, and case-sensitive rules for every provider. Empty
+        paths are skipped.
+        """
+        lang_map = get_settings().get("language_extension_map_org", {}) or {}
+        get_language = build_language_file_matcher(lang_map)
+
+        lang_count = Counter()
+        for path in paths:
+            if not path:
+                continue
+            language = get_language(path)
+            if language:
+                lang_count[language] += 1
+
+        total = sum(lang_count.values()) or 1
+        return {lang: count / total * 100 for lang, count in lang_count.items()}
 
     @abstractmethod
     def get_pr_branch(self):
@@ -757,34 +835,29 @@ class GitProvider(ABC):
             self.user_description = description
             return description
 
-        # if the existing description was generated by the pr-agent, but it doesn't contain a user description,
-        # return nothing (empty string) because it means there is no user description
         user_description_header = "### **user description**"
-        if user_description_header not in description_lowercase:
+        headers = iter(self._iter_description_headers(description))
+        start_position = next((end for header, _, end in headers if header == user_description_header), None)
+        if start_position is None:
+            leading_text = self._get_text_before_first_header(description)
+            if leading_text:
+                get_logger().info("Existing description was generated by the pr-agent without a user "
+                                  "description header; keeping the text above the first section",
+                                  description=leading_text)
+                self.user_description = leading_text
+                return leading_text
             get_logger().info("Existing description was generated by the pr-agent, "
                               "but it doesn't contain a user description")
             return ""
 
-        # otherwise, extract the original user description from the existing pr-agent description and return it
-        # user_description_start_position = description_lowercase.find(user_description_header)
-        #     + len(user_description_header)
-        # return description[user_description_start_position:].split("\n", 1)[-1].strip()
-
-        # the 'user description' is in the beginning. extract and return it
-        possible_headers = self._possible_headers()
-        start_position = description_lowercase.find(user_description_header) + len(user_description_header)
-        end_position = len(description)
-        for header in possible_headers: # try to clip at the next header
-            if header != user_description_header and header in description_lowercase:
-                end_position = min(end_position, description_lowercase.find(header))
-        if end_position != len(description) and end_position > start_position:
+        # Ignore quoted headers and sections preceding the selected user description.
+        end_position = next((start for header, start, _ in headers if header != user_description_header), None)
+        if end_position is not None:
             original_user_description = description[start_position:end_position].strip()
             if original_user_description.endswith("___"):
                 original_user_description = original_user_description[:-3].strip()
         else:
-            original_user_description = description.split("___")[0].strip()
-            if original_user_description.lower().startswith(user_description_header):
-                original_user_description = original_user_description[len(user_description_header):].strip()
+            original_user_description = description[start_position:].split("___")[0].strip()
 
         get_logger().info("Extracted user description from existing description",
                           description=original_user_description)
@@ -799,10 +872,46 @@ class GitProvider(ABC):
                 "### **type**",
                 "### **description**",
                 "### **labels**",
-                "### 🤖 generated by pr agent")
+                "### 🤖 generated by pr agent",
+                f"### 🤖 generated by {get_bot_display_name().lower()}")
 
-    # Headers that are unique to pr-agent output; humans never write these
-    # naturally, so they can safely be matched anywhere in the body.
+    def _iter_description_headers(self, description: str) -> Iterator[tuple[str, int, int]]:
+        """Yield structural headers and original offsets outside bounded Markdown fences."""
+        fence_char = ""
+        fence_length = 0
+        offset = 0
+        for line in description.split("\n"):
+            # Only LF starts a new physical line; preserve CRLF and Unicode offsets.
+            delimiter = line.lstrip(" ")
+            indent = len(line) - len(delimiter)
+            if indent <= 3 and delimiter[:1] in ("`", "~"):
+                char = delimiter[0]
+                length = len(delimiter) - len(delimiter.lstrip(char))
+                if fence_char:
+                    if char == fence_char and length >= fence_length and not delimiter[length:].strip():
+                        fence_char = ""
+                elif length >= 3 and (char != "`" or "`" not in delimiter[length:]):
+                    fence_char, fence_length = char, length
+                offset += len(line) + 1
+                continue
+            if not fence_char:
+                comparison = line.lower()
+                generated_by_comparison = comparison.rstrip()
+                for header in self._possible_headers():
+                    generated_by_header = header.startswith("### 🤖 generated by ")
+                    if generated_by_header:
+                        matches = (
+                            generated_by_comparison == header
+                            or generated_by_comparison.startswith(f"{header} at ")
+                        )
+                    else:
+                        matches = comparison.startswith(header)
+                    if matches:
+                        yield header, offset, offset + len(header)
+                        break
+            offset += len(line) + 1
+
+    # Unique headers tolerate leading content in old generated descriptions (#2633).
     _UNIQUE_PR_AGENT_HEADERS = frozenset((
         "### **user description**",
         "### **pr type**",
@@ -811,26 +920,40 @@ class GitProvider(ABC):
         "### \U0001f916 generated by pr agent",
     ))
 
+    # Rich-text editors rewrite the hidden marker and "___" separators, so match loosely.
+    _GENERATED_MARKER_LINE = re.compile(r"<!--\s*pr-agent-generated\s*-->", re.IGNORECASE)
+    _SEPARATOR_LINE = re.compile(r"_{3,}|-{3,}|\*{3,}")
+
+    def _get_text_before_first_header(self, description: str) -> str:
+        """Return author text left above the first pr-agent section after its header was removed."""
+        first_header = next(iter(self._iter_description_headers(description)), None)
+        # Marker mode interleaves "Generated by" sections with the user's template; text above
+        # the first one is a template fragment, and republishing it would drop the rest.
+        if first_header is None or first_header[0].startswith("### 🤖 generated by "):
+            return ""
+        lines = description[:first_header[1]].split("\n")
+
+        def is_edge(line: str) -> bool:
+            stripped = line.strip()
+            return (not stripped or bool(self._SEPARATOR_LINE.fullmatch(stripped))
+                    or bool(self._GENERATED_MARKER_LINE.fullmatch(stripped)))
+
+        start, end = 0, len(lines)
+        while start < end and is_edge(lines[start]):
+            start += 1
+        while end > start and is_edge(lines[end - 1]):
+            end -= 1
+        return "\n".join(lines[start:end]).strip()
+
     def _is_generated_by_pr_agent(self, description_lowercase: str) -> bool:
-        # Fast path: hidden HTML comment injected at write time.
+        # Keep the hidden marker as an unconditional anywhere fast path.
         if '<!-- pr-agent-generated -->' in description_lowercase:
             return True
-        possible_headers = self._possible_headers()
-        # For headers unique to pr-agent, tolerate leading content (the ratchet
-        # case from #2633: a description like "Fixes #42\n### **PR Type**" should
-        # still be recognized as pr-agent output).
-        for header in possible_headers:
-            # the header must start its own line: a quoted copy, e.g. inside a
-            # blockquote or backticks, is somebody else's text, not ours
-            if header in self._UNIQUE_PR_AGENT_HEADERS and (
-                    description_lowercase.startswith(header)
-                    or ("\n" + header) in description_lowercase):
-                return True
-        # For generic headers (type, description, labels), require startswith
-        # to avoid misclassifying human descriptions that happen to contain
-        # one of these common markdown headings.
-        return any(description_lowercase.startswith(header) for header in possible_headers
-                   if header not in self._UNIQUE_PR_AGENT_HEADERS)
+        unique_headers = self._UNIQUE_PR_AGENT_HEADERS | {
+            f"### \U0001f916 generated by {get_bot_display_name().lower()}"
+        }
+        return any(header in unique_headers or start == 0
+                   for header, start, _ in self._iter_description_headers(description_lowercase))
 
     @abstractmethod
     def get_repo_settings(self):
@@ -899,6 +1022,15 @@ class GitProvider(ABC):
     def get_repo_file_content(self, file_path: str, from_default_branch: bool = False):
         return ""
 
+    def list_repo_directory(self, dir_path: str, from_default_branch: bool = False) -> list[str] | None:
+        """Return the repository-relative paths of files directly inside ``dir_path``.
+
+        Repo context uses this to expand single-directory glob entries such as ``docs/adr/*.md``.
+        Returns None when the provider cannot list directories, and an empty list for a missing
+        directory. Transient errors propagate so a failed listing is not cached.
+        """
+        return None
+
     def get_issue_content(self, repo_obj, issue_number: int):
         """Fetch issue content within this provider's authorized repository boundary."""
         raise NotImplementedError("This provider cannot fetch GitHub issue content")
@@ -926,6 +1058,33 @@ class GitProvider(ABC):
             return False
         normalize = (lambda value: value) if case_sensitive else str.casefold
         return normalize(repo_id) in {
+            normalize(value.strip().strip("/")) for value in allowed if isinstance(value, str) and value.strip()
+        }
+
+    def is_sibling_namespace_allowed(self, sibling_namespace: str, owning_namespace: str | None,
+                                     *, case_sensitive: bool = True) -> bool:
+        """Approve the namespace a sibling repository resolved into.
+
+        The reviewed repository's own org/group/workspace is always approved, which is the
+        only thing allowed by default: config.repo_context_sibling_namespaces is empty, so
+        this keeps the owning-namespace bound exactly as it was. A host that spreads one
+        project's dependencies over several groups (a submodule in a shared library group,
+        say) names the extra ones there.
+
+        This widens only which namespaces an already-approved repo_context_sibling_repos
+        entry may resolve into; it never makes a repository selectable on its own, and the
+        requester's read access is still checked separately. Host-only, like the repository
+        allowlist it accompanies: repository settings and comment arguments cannot set it.
+        """
+        if not sibling_namespace:
+            return False
+        normalize = (lambda value: value) if case_sensitive else str.casefold
+        if owning_namespace and normalize(sibling_namespace) == normalize(owning_namespace):
+            return True
+        allowed = get_settings().config.get("repo_context_sibling_namespaces", [])
+        if not isinstance(allowed, list):
+            return False
+        return normalize(sibling_namespace) in {
             normalize(value.strip().strip("/")) for value in allowed if isinstance(value, str) and value.strip()
         }
 
@@ -969,18 +1128,16 @@ class GitProvider(ABC):
     def get_line_link(self, relevant_file: str, relevant_line_start: int, relevant_line_end: int = None) -> str:
         return ""
 
-    def get_lines_link_original_file(self, filepath:str, component_range: Range) -> str:
-        return ""
-
     #### comments operations ####
     @abstractmethod
     def publish_comment(self, pr_comment: str, is_temporary: bool = False):
         pass
 
-    def should_publish_review_as_thread(self) -> bool:
-        return False
+    def publish_command_failure(self, command: str, message: str):
+        """Report that `command` ("describe", "improve") failed. Providers with per-command outputs override this."""
+        return self.publish_comment(message)
 
-    def should_publish_improve_as_thread(self) -> bool:
+    def should_publish_review_as_thread(self) -> bool:
         return False
 
     def supports_html_comment_markers(self) -> bool:
@@ -1031,7 +1188,8 @@ class GitProvider(ABC):
                                    final_update_message=True,
                                    as_thread: bool = False,
                                    identity_marker: str | None = None,
-                                   legacy_initial_header: str | None = None):
+                                   legacy_initial_header: str | None = None,
+                                   require_agent_authorship: bool = False):
         if not self.supports_comment_editing():
             return self.publish_comment(pr_comment, **({'as_thread': True} if as_thread else {}))
         return self.publish_persistent_comment_full(
@@ -1043,6 +1201,7 @@ class GitProvider(ABC):
             as_thread=as_thread,
             identity_marker=identity_marker,
             legacy_initial_header=legacy_initial_header,
+            require_agent_authorship=require_agent_authorship,
         )
 
     @staticmethod
@@ -1095,7 +1254,7 @@ class GitProvider(ABC):
             identifiers = (
                 [identity_marker, legacy_initial_header]
                 if identity_marker
-                else [initial_header]
+                else [initial_header, legacy_initial_header]
             )
             comment_to_update = None
             for comment, _body in GitProvider._iter_persistent_comments(
@@ -1111,7 +1270,7 @@ class GitProvider(ABC):
                 latest_commit_url = self.get_latest_commit_url()
                 comment_url = self.get_comment_url(comment)
                 if update_header:
-                    update_message = f"#### ({name.capitalize()} updated until commit {latest_commit_url})\n"
+                    update_message = format_persistent_update_header(name, latest_commit_url)
                     update_anchor = render_hidden_marker(identity_marker, self) if identity_marker else initial_header
                     updated_anchor = f"{update_anchor}\n\n{update_message}"
                     pr_comment_updated = pr_comment.replace(update_anchor, updated_anchor, 1)
@@ -1128,7 +1287,7 @@ class GitProvider(ABC):
                 if final_update_message:
                     try:
                         status_comment = self.publish_comment(
-                            f"**[Persistent {name}]({comment_url})** updated to latest commit {latest_commit_url}")
+                            format_persistent_update_notice(name, comment_url, latest_commit_url))
                         if status_comment is None or status_comment is False:
                             get_logger().warning(
                                 "Persistent review update message was not published; "
@@ -1181,7 +1340,16 @@ class GitProvider(ABC):
 
     #### labels operations ####
     @abstractmethod
-    def publish_labels(self, labels):
+    def publish_labels(self, labels) -> bool | None:
+        """Acknowledge label publication without guaranteeing remote label equality.
+
+        ``labels`` is the complete set the PR should end up with. Labels missing from it
+        are removed, so callers include the existing labels they want to keep.
+
+        Return True on normal completion or a provider-specific no-op, and exact False
+        for a known normalized failure. Legacy/custom providers may return None;
+        callers must check ``result is False`` to detect an acknowledged failure.
+        """
         pass
 
     @abstractmethod
@@ -1245,7 +1413,7 @@ class GitProvider(ABC):
     #### commits operations ####
     @abstractmethod
     def get_commit_messages(self) -> str:
-        pass
+        return ""
 
     def get_pr_url(self) -> str:
         if hasattr(self, 'pr_url'):
@@ -1268,7 +1436,21 @@ class GitProvider(ABC):
         """
         return ""
 
-    def auto_approve(self) -> bool:
+    def get_pr_identity(self) -> dict:
+        """Return the identity external output sinks attach to a run.
+
+        Providers that can expose a stable repository name and PR number override
+        this. Values are always present; an unavailable value is an empty string.
+        """
+        return {
+            "url": self.get_pr_url() or "",
+            "provider": "",
+            "repo": "",
+            "number": "",
+            "head_sha": self.get_pr_head_sha() or "",
+        }
+
+    def auto_approve(self, body: str = "") -> bool:
         return False
 
     def dismiss_stale_changes_requested_reviews(self) -> int:
@@ -1281,12 +1463,36 @@ class GitProvider(ABC):
         """
         return 0
 
+    def revoke_auto_approval(self, reason: str) -> bool:
+        return False
+
+    def get_head_ci_status(self, sha: str | None = None) -> str | None:
+        """Return the head CI state for `sha` (or the PR head SHA if None).
+
+        Returns 'passed', 'failed', 'pending', 'none', or None if unsupported or on error.
+        """
+        return None
+
+    def is_head_stale_against_base(self) -> bool | None:
+        """Return whether any file in the PR changed on the base branch after the head's last CI run.
+
+        Returns True (stale), False (not stale), or None if unsupported or on error.
+        """
+        return None
+
+    def are_all_authors_human(self) -> bool | None:
+        """Return whether the PR author and every commit author are human (not bot accounts).
+
+        Returns True (all human), False (contains bot account), or None if unsupported or on error.
+        """
+        return None
+
     def calc_pr_statistics(self, pull_request_data: dict):
         return {}
 
     def get_num_of_files(self):
         try:
-            return len(self.get_diff_files())
+            return len(self.get_files())
         except Exception:
             return -1
 
@@ -1299,6 +1505,39 @@ class GitProvider(ABC):
         suffix = "..."
         suffix = suffix[:max_chars]
         return output[:max_chars - len(suffix)] + suffix
+
+    def limit_title_characters(self, title: str, max_chars: int) -> str:
+        """Fit a /describe title into the platform's title limit of max_chars characters."""
+        if len(title) <= max_chars:
+            return title
+        get_logger().warning(
+            f"PR title of {len(title)} characters is over the limit of "
+            f"{max_chars}; truncated"
+        )
+        suffix = "..."
+        return title[:max_chars - len(suffix)] + suffix
+
+    def limit_description_characters(self, pr_body: str, max_chars: int) -> str:
+        """Fit a /describe body into the platform's description limit of max_chars characters.
+
+        Drop the usage guide first, then the file walkthrough and what follows it, and cut the text
+        only when it is still too long.
+        """
+        if len(pr_body) <= max_chars:
+            return pr_body
+        full_length = len(pr_body)
+        usage_guide_start = pr_body.rfind(_DESCRIBE_USAGE_GUIDE)
+        if usage_guide_start != -1:
+            pr_body = pr_body[:usage_guide_start]
+        if len(pr_body) > max_chars:
+            walkthrough_start = max(pr_body.rfind(opener) for opener in _FILE_WALKTHROUGH_OPENERS)
+            if walkthrough_start != -1:
+                pr_body = pr_body[:walkthrough_start]
+        if len(pr_body) > max_chars:
+            pr_body = pr_body[:max_chars - len(_DESCRIPTION_TRUNCATED)] + _DESCRIPTION_TRUNCATED
+        get_logger().warning(f"PR description of {full_length} characters is over the limit of {max_chars}; "
+                             f"publishing {len(pr_body)}")
+        return pr_body
 
 
 def get_main_pr_language(languages, files) -> str:
@@ -1387,12 +1626,31 @@ def get_main_pr_language(languages, files) -> str:
 
 
 
+@dataclass(frozen=True)
+class PRCommit:
+    sha: str
+    message: str
+    url: str = ""
+    parents: tuple[str, ...] | None = None
+
+
+_HUNK_LINE_NUMBERS_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+\d+(?:,\d+)? @@", re.MULTILINE)
+
+
+def commit_patch_fingerprint(files: Iterable[tuple[str, str]]) -> str:
+    digest = hashlib.sha256()
+    for name, patch in sorted((name, _HUNK_LINE_NUMBERS_RE.sub("@@", patch)) for name, patch in files):
+        digest.update(f"{name}\0{patch}\0".encode())
+    return digest.hexdigest()
+
+
 class IncrementalPR:
     def __init__(self, is_incremental: bool = False):
         self.is_incremental = is_incremental
         self.commits_range = None
         self.first_new_commit = None
         self.last_seen_commit = None
+        self.head_sha = None
 
     @property
     def first_new_commit_sha(self):

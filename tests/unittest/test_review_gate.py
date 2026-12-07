@@ -1,12 +1,12 @@
 import unittest
 from unittest.mock import Mock, patch
 
-from pr_agent.tools.pr_reviewer import PRReviewer
+from pr_agent.commands.pr_reviewer import PRReviewer
 
 
 class TestReviewGate(unittest.TestCase):
 
-    @patch('pr_agent.tools.pr_reviewer.get_git_provider_with_context')
+    @patch('pr_agent.commands.pr_reviewer.get_git_provider_with_context')
     def setUp(self, mock_get_git_provider):
         # Create a mock git provider
         mock_git_provider = Mock()
@@ -24,7 +24,7 @@ class TestReviewGate(unittest.TestCase):
         self.pr_reviewer = PRReviewer(pr_url="https://github.com/user/repo/pull/1")
         # The git_provider is now the mock because we patched get_git_provider_with_context
 
-    @patch('pr_agent.tools.pr_reviewer.get_settings')
+    @patch('pr_agent.commands.pr_reviewer.get_settings')
     def test_gate_disabled(self, mock_get_settings):
         # PR reviewer is disabled
         mock_settings = Mock()
@@ -44,7 +44,7 @@ class TestReviewGate(unittest.TestCase):
         self.assertIsNone(event)
         self.assertIsNone(body)
 
-    @patch('pr_agent.tools.pr_reviewer.get_settings')
+    @patch('pr_agent.commands.pr_reviewer.get_settings')
     def test_gate_enabled_clean_verdict(self, mock_get_settings):
         # No key issues and no security concerns
         mock_settings = Mock()
@@ -62,7 +62,7 @@ class TestReviewGate(unittest.TestCase):
         self.assertEqual(event, "APPROVE")
         self.assertIsNone(body)
 
-    @patch('pr_agent.tools.pr_reviewer.get_settings')
+    @patch('pr_agent.commands.pr_reviewer.get_settings')
     def test_gate_enabled_with_key_issues(self, mock_get_settings):
         # Has key issues
         mock_settings = Mock()
@@ -88,7 +88,7 @@ class TestReviewGate(unittest.TestCase):
         self.assertIn("### Key Issues Found", body)
         self.assertIn("- **Test Header** (file.py): Test content", body)
 
-    @patch('pr_agent.tools.pr_reviewer.get_settings')
+    @patch('pr_agent.commands.pr_reviewer.get_settings')
     def test_gate_enabled_with_security_concern(self, mock_get_settings):
         # Has security concerns
         mock_settings = Mock()
@@ -109,7 +109,7 @@ class TestReviewGate(unittest.TestCase):
         self.assertIn("The review flagged a possible security concern that needs to be addressed.", body)
         self.assertNotIn("### Key Issues Found", body)
 
-    @patch('pr_agent.tools.pr_reviewer.get_settings')
+    @patch('pr_agent.commands.pr_reviewer.get_settings')
     def test_gate_enabled_with_both_key_issues_and_security_concern(self, mock_get_settings):
         # Has both key issues and security concerns
         mock_settings = Mock()
@@ -137,7 +137,7 @@ class TestReviewGate(unittest.TestCase):
         self.assertIn("### Security Concern", body)
         self.assertIn("The review flagged a possible security concern that needs to be addressed.", body)
 
-    @patch('pr_agent.tools.pr_reviewer.get_settings')
+    @patch('pr_agent.commands.pr_reviewer.get_settings')
     def test_gate_enabled_with_key_issues_as_empty_string(self, mock_get_settings):
         # key_issues as empty string
         mock_settings = Mock()
@@ -155,7 +155,7 @@ class TestReviewGate(unittest.TestCase):
         self.assertEqual(event, "APPROVE")
         self.assertIsNone(body)
 
-    @patch('pr_agent.tools.pr_reviewer.get_settings')
+    @patch('pr_agent.commands.pr_reviewer.get_settings')
     def test_gate_enabled_with_key_issues_as_string_empty_brackets(self, mock_get_settings):
         # key_issues as "[]"
         mock_settings = Mock()
@@ -173,7 +173,7 @@ class TestReviewGate(unittest.TestCase):
         self.assertEqual(event, "APPROVE")
         self.assertIsNone(body)
 
-    @patch('pr_agent.tools.pr_reviewer.get_settings')
+    @patch('pr_agent.commands.pr_reviewer.get_settings')
     def test_gate_enabled_with_key_issues_as_string_empty_braces(self, mock_get_settings):
         # key_issues as "{}"
         mock_settings = Mock()
@@ -191,7 +191,7 @@ class TestReviewGate(unittest.TestCase):
         self.assertEqual(event, "APPROVE")
         self.assertIsNone(body)
 
-    @patch('pr_agent.tools.pr_reviewer.get_settings')
+    @patch('pr_agent.commands.pr_reviewer.get_settings')
     def test_gate_enabled_with_key_issues_as_none(self, mock_get_settings):
         # key_issues as None
         mock_settings = Mock()
@@ -209,7 +209,7 @@ class TestReviewGate(unittest.TestCase):
         self.assertEqual(event, "APPROVE")
         self.assertIsNone(body)
 
-    @patch('pr_agent.tools.pr_reviewer.get_settings')
+    @patch('pr_agent.commands.pr_reviewer.get_settings')
     def test_gate_enabled_with_key_issues_as_list_of_dicts(self, mock_get_settings):
         # key_issues as a list of dicts (expected format)
         mock_settings = Mock()
@@ -241,7 +241,7 @@ class TestReviewGate(unittest.TestCase):
         self.assertNotIn(raw_dict_repr, body)
         self.assertNotIn("### Security Concern", body)
 
-    @patch('pr_agent.tools.pr_reviewer.get_settings')
+    @patch('pr_agent.commands.pr_reviewer.get_settings')
     def test_gate_enabled_with_key_issues_as_list_with_non_dict(self, mock_get_settings):
         # key_issues as a list containing a non-dict (e.g., a string)
         mock_settings = Mock()
@@ -264,7 +264,7 @@ class TestReviewGate(unittest.TestCase):
         self.assertIn("- This is a string issue", body)
         self.assertNotIn("### Security Concern", body)
 
-    @patch('pr_agent.tools.pr_reviewer.get_settings')
+    @patch('pr_agent.commands.pr_reviewer.get_settings')
     def test_gate_enabled_with_security_concerns_yes_case_insensitive(self, mock_get_settings):
         # security_concerns as "Yes"
         mock_settings = Mock()
@@ -285,7 +285,7 @@ class TestReviewGate(unittest.TestCase):
         self.assertIn("The review flagged a possible security concern that needs to be addressed.", body)
         self.assertNotIn("### Key Issues Found", body)
 
-    @patch('pr_agent.tools.pr_reviewer.get_settings')
+    @patch('pr_agent.commands.pr_reviewer.get_settings')
     def test_gate_enabled_with_security_concerns_as_none(self, mock_get_settings):
         # security_concerns as None
         mock_settings = Mock()
@@ -305,7 +305,7 @@ class TestReviewGate(unittest.TestCase):
         self.assertEqual(event, "APPROVE")
         self.assertIsNone(body)
 
-    @patch('pr_agent.tools.pr_reviewer.get_settings')
+    @patch('pr_agent.commands.pr_reviewer.get_settings')
     def test_gate_enabled_with_security_concerns_as_dict_no_crash(self, mock_get_settings):
         # security_concerns as a dict (should not crash)
         mock_settings = Mock()

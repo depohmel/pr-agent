@@ -7,7 +7,7 @@ from unittest.mock import Mock
 
 import pytest
 
-from pr_agent.tools.ticket_pr_compliance_check import (
+from pr_agent.commands.ticket_pr_compliance_check import (
     BRANCH_ISSUE_PATTERN,
     MAX_SHORTHAND_ISSUE_DIGITS,
     extract_ticket_links_from_pr_description,
@@ -227,7 +227,7 @@ def test_invalid_provider_web_origin_does_not_admit_full_url(base):
 
 def test_unparseable_web_origin_warns_without_changing_shorthand_fallback(monkeypatch):
     logger = Mock()
-    monkeypatch.setattr("pr_agent.tools.ticket_pr_compliance_check.get_logger", lambda: logger)
+    monkeypatch.setattr("pr_agent.commands.ticket_pr_compliance_check.get_logger", lambda: logger)
     base = "https://ghe.example.test:bad"
 
     assert extract_ticket_links_from_pr_description(
@@ -289,7 +289,7 @@ def test_regression_mid_token_does_not_match_cross_repo():
 def description_regex(monkeypatch):
     def configure(pattern):
         monkeypatch.setattr(
-            "pr_agent.tools.ticket_pr_compliance_check.get_settings",
+            "pr_agent.commands.ticket_pr_compliance_check.get_settings",
             lambda: {"config.description_issue_regex": pattern},
         )
     return configure
@@ -312,7 +312,7 @@ def test_invalid_custom_pattern_falls_back(description_regex, pattern, monkeypat
     from unittest.mock import Mock
 
     logger = Mock()
-    monkeypatch.setattr("pr_agent.tools.ticket_pr_compliance_check.get_logger", lambda: logger)
+    monkeypatch.setattr("pr_agent.commands.ticket_pr_compliance_check.get_logger", lambda: logger)
     description_regex(pattern)
     assert _links("PR #56") == [f"{BASE}/{REPO}/issues/56"]
     logger.warning.assert_called_once()
@@ -394,3 +394,22 @@ def test_full_issue_url_preserves_ascii_case_insensitive_authority():
     url = f"HTTPS://GHE.EXAMPLE.TEST:8443/{REPO}/issues/12"
 
     assert extract_ticket_links_from_pr_description(url, REPO, base) == [url]
+
+
+def test_reference_style_markdown_link_text_is_not_a_ticket():
+    description = "See [#6211][release]\n\n[release]: https://example.com/changelog"
+
+    assert _links(description) == []
+
+
+def test_html_anchor_text_with_quoted_greater_than_is_not_a_ticket():
+    description = '<a title="a > b" href="https://example.com/changelog">#42</a>'
+
+    assert _links(description) == []
+
+
+def test_custom_pattern_ignores_matches_inside_html_comments(description_regex):
+    description_regex(r"(?i)(?:fixes|closes|resolves)\s+#(\d+)")
+    description = "<!-- Example: Closes #1234 -->\nCloses #42"
+
+    assert _links(description) == [f"{BASE}/{REPO}/issues/42"]

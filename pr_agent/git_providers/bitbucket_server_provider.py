@@ -1,6 +1,5 @@
 import difflib
 import subprocess
-from collections import Counter
 from types import SimpleNamespace
 from urllib.parse import quote, quote_plus, urlparse
 
@@ -11,13 +10,24 @@ from requests.exceptions import HTTPError
 from pr_agent.agent.request_policy import policy_metadata, policy_value
 
 from ..algo.file_filter import filter_ignored
-from ..algo.git_patch_processing import decode_if_bytes
-from ..algo.language_handler import build_language_file_matcher, is_valid_file
+from ..algo.git_patch_processing import count_patch_lines, decode_if_bytes, split_diff_lines
+from ..algo.language_handler import is_valid_file
 from ..algo.types import EDIT_TYPE, FilePatchInfo
 from ..algo.utils import find_line_number_of_relevant_line_in_file, load_large_diff, replace_suggestion_blocks
 from ..config_loader import get_settings, get_verbosity_level
 from ..log import get_logger
 from .git_provider import GitProvider, cache_languages, get_git_ssl_env
+
+# Official Bitbucket Server API: Comment.getText() is
+# @RequiredString(size=32768) — "the raw text of the comment (limited to 32k)".
+# The REST API reports validation failures as HTTP 400, so an overlong review
+# would fail the whole publish rather than being truncated server-side.
+MAX_PR_COMMENT_BITBUCKET_SERVER_LENGTH = 32768
+
+# Official Bitbucket Server API: PullRequest.getDescription() is
+# @OptionalString(size=32768) — "limit to 32k". REST validation returns HTTP 400,
+# so an overlong /describe body would fail the whole publish.
+MAX_PR_DESCRIPTION_BITBUCKET_SERVER_LENGTH = 32768
 
 
 class BitbucketServerProvider(GitProvider):
@@ -43,6 +53,10 @@ class BitbucketServerProvider(GitProvider):
         self.diff_files = None
         self._pr_changes = None
         self.bitbucket_pull_request_api_url = pr_url
+        # The reviewer reserves the hidden state marker inside max_comment_chars
+        # (see PRReviewer._review_comment_max_chars). Without this, a long review
+        # is truncated at the tail by publish_comment and the marker is lost.
+        self.max_comment_chars = MAX_PR_COMMENT_BITBUCKET_SERVER_LENGTH
         self.bearer_token = get_settings().get("BITBUCKET_SERVER.BEARER_TOKEN", None)
         # Get username and password from settings
         username = get_settings().get("BITBUCKET_SERVER.USERNAME", None)
@@ -105,7 +119,7 @@ class BitbucketServerProvider(GitProvider):
                                    f"project_name={project_name}, default_branch_dict={default_branch_dict}")
                 return ("", "")
         elif '.git' in repo_git_url and 'scm/' in repo_git_url:
-            repo_path = repo_git_url.split('.git')[0].split('scm/')[-1]
+            repo_path = repo_git_url.rstrip('/').removesuffix('.git').split('scm/')[-1]
             if repo_path.count('/') == 1:  # Has to have the form <workspace>/<repo>
                 workspace_name, project_name = repo_path.split('/')
         if not workspace_name or not project_name:
@@ -136,10 +150,10 @@ class BitbucketServerProvider(GitProvider):
                 get_logger().info(f"Failed to load .pr_agent.toml file, error: {e}")
         except Exception as e:
             get_logger().info(f"Failed to load .pr_agent.toml file, error: {e}")
-        return settings_files if settings_files else ""
+        return settings_files or ""
 
     def _get_global_settings_cache_key(self, workspace: str) -> str:
-        return f"bitbucket-server:{getattr(self, 'bitbucket_server_url', '')}:{workspace}"
+        return f"bitbucket-server:{getattr(self, "bitbucket_server_url", "")}:{workspace}"
 
     def _fetch_global_repo_settings(self, workspace, settings_repo):
         # A missing settings repo/file (404) is an expected fallback -> return "" (cached).
@@ -171,12 +185,12 @@ class BitbucketServerProvider(GitProvider):
         original_suggestion = suggestion.get('original_suggestion', None)  # needed for diff code
         if original_suggestion:
             try:
-                existing_code = original_suggestion['existing_code'].rstrip() + "\n"
-                improved_code = original_suggestion['improved_code'].rstrip() + "\n"
+                existing_code = original_suggestion['existing_code'].rstrip(" \t\r\n") + "\n"
+                improved_code = original_suggestion['improved_code'].rstrip(" \t\r\n") + "\n"
                 diff = difflib.unified_diff(existing_code.split('\n'), improved_code.split('\n'), n=999)
                 patch_orig = "\n".join(diff)
-                patch = "\n".join(patch_orig.splitlines()[5:]).strip('\n')
-                diff_code = f"\n\n```diff\n{patch.rstrip()}\n```"
+                patch = "\n".join(split_diff_lines(patch_orig)[5:]).strip('\n').rstrip(" \t\r\n")
+                diff_code = f"\n\n```diff\n{patch}\n```"
                 body = replace_suggestion_blocks(body, diff_code)
             except Exception as e:
                 get_logger().exception(f"Bitbucket failed to get diff code for publishing, error: {e}")
@@ -213,7 +227,13 @@ class BitbucketServerProvider(GitProvider):
         get_logger().error(f"Bitbucket Server failed to publish code suggestion, error: {error}")
 
     def is_supported(self, capability: str) -> bool:
-        if capability in ['get_labels', 'gfm_markdown']:
+        if capability in [
+            'get_labels',
+            'gfm_markdown',
+            'head_ci_status',
+            'head_staleness',
+            'author_human_check',
+        ]:
             return False
         return True
 
@@ -228,9 +248,10 @@ class BitbucketServerProvider(GitProvider):
     def get_file(self, path: str, commit_id: str, *, missing_is_error: bool = False):
         file_content = ""
         try:
+            # atlassian adds the path to the URL unescaped; quote it so "#", "?" and "%" stay part of the file name.
             file_content = self.bitbucket_client.get_content_of_file(self.workspace_slug,
                                                                      self.repo_slug,
-                                                                     path,
+                                                                     quote(path, safe="/"),
                                                                      commit_id)
         except HTTPError as e:
             if getattr(getattr(e, "response", None), "status_code", None) == 404:
@@ -271,7 +292,9 @@ class BitbucketServerProvider(GitProvider):
         return guaranteed_common_ancestor
 
     def get_diff_files(self) -> list[FilePatchInfo]:
-        if self.diff_files:
+        # `is not None`: an empty diff is a completed result and caches like any other,
+        # so repeated calls within a command make one round of API calls (#4860).
+        if self.diff_files is not None:
             return self.diff_files
 
         head_sha = self.pr.fromRef['latestCommit']
@@ -365,7 +388,7 @@ class BitbucketServerProvider(GitProvider):
             patch = "" if content_fetch_failed else load_large_diff(
                 file_path, new_file_content_str, original_file_content_str, show_warning=False)
 
-            patch_lines = patch.splitlines(keepends=True)
+            num_plus_lines, num_minus_lines = count_patch_lines(patch)
             diff_files.append(
                 FilePatchInfo(
                     original_file_content_str,
@@ -374,8 +397,8 @@ class BitbucketServerProvider(GitProvider):
                     file_path,
                     edit_type=edit_type,
                     old_filename=old_filename,
-                    num_plus_lines=len([line for line in patch_lines if line.startswith('+')]),
-                    num_minus_lines=len([line for line in patch_lines if line.startswith('-')]),
+                    num_plus_lines=num_plus_lines,
+                    num_minus_lines=num_minus_lines,
                     content_fetch_failed=content_fetch_failed,
                 )
             )
@@ -386,15 +409,20 @@ class BitbucketServerProvider(GitProvider):
 
     def publish_comment(self, pr_comment: str, is_temporary: bool = False, as_thread: bool = False):
         if not is_temporary:
+            pr_comment = self.limit_output_characters(pr_comment, MAX_PR_COMMENT_BITBUCKET_SERVER_LENGTH)
             return self.bitbucket_client.add_pull_request_comment(
                 self.workspace_slug, self.repo_slug, self.pr_num, pr_comment
             )
         return None
 
+    def supports_html_comment_markers(self) -> bool:
+        return False
+
     def supports_review_comment_identity(self) -> bool:
         return True
 
     def edit_comment(self, comment, body: str) -> bool:
+        body = self.limit_output_characters(body, MAX_PR_COMMENT_BITBUCKET_SERVER_LENGTH)
         try:
             self.bitbucket_client.update_pull_request_comment(
                 self.workspace_slug,
@@ -495,6 +523,7 @@ class BitbucketServerProvider(GitProvider):
                                    "to publish an inline comment")
                 return False
             relevant_file, relevant_line_in_file = comment["path"], comment["position"]
+        body = self.limit_output_characters(body, MAX_PR_COMMENT_BITBUCKET_SERVER_LENGTH)
         payload = {
             "text": body,
             "severity": "NORMAL",
@@ -549,25 +578,9 @@ class BitbucketServerProvider(GitProvider):
         # list, which would post the already-accepted suggestions a second time.
         return published_count > 0 or publishable_count == 0
 
-    def get_title(self):
-        return self.pr.title
-
     @cache_languages
     def get_languages(self):
-        # Return {language name: percentage}, like the other providers.
-        lang_map = get_settings().get("language_extension_map_org", {}) or {}
-        get_language = build_language_file_matcher(lang_map)
-
-        lang_count = Counter()
-        for filename in self.get_files():
-            if not filename:
-                continue
-            language = get_language(filename)
-            if language:
-                lang_count[language] += 1
-
-        total = sum(lang_count.values()) or 1
-        return {lang: count / total * 100 for lang, count in lang_count.items()}
+        return self._language_percentages(self.get_files())
 
     def get_pr_branch(self):
         return self.pr.fromRef['displayId']
@@ -637,6 +650,18 @@ class BitbucketServerProvider(GitProvider):
             get_logger().warning(f"Failed to get head SHA, error: {e}")
             return ""
 
+    def get_pr_identity(self) -> dict:
+        repo = "/".join(
+            str(part) for part in (self.workspace_slug, self.repo_slug) if part
+        )
+        return {
+            "url": self.get_pr_url() or "",
+            "provider": "bitbucket_server",
+            "repo": repo,
+            "number": self.pr_num if self.pr_num is not None else "",
+            "head_sha": self.get_pr_head_sha(),
+        }
+
     def add_eyes_reaction(self, issue_comment_id: int, disable_eyes: bool = False) -> int | None:
         return None
 
@@ -644,14 +669,23 @@ class BitbucketServerProvider(GitProvider):
         return True
 
     @staticmethod
+    def _pr_path_index(path_parts: list[str]) -> int | None:
+        # Index of the segment that starts {projects|users}/{owner}/repos/{repo}/pull-requests/{id}, so a context
+        # path, project, user or repository named "projects" or "users" is not taken for it.
+        for index, part in enumerate(path_parts[:-5]):
+            if (part in ("projects", "users") and path_parts[index + 2] == "repos"
+                    and path_parts[index + 4] == "pull-requests"):
+                return index
+        return None
+
+    @staticmethod
     def _parse_bitbucket_server(url: str) -> str:
         # PR URLs use either projects/{project} or users/{user} after the Bitbucket Server base URL.
         parsed_url = urlparse(url)
-        server_path = parsed_url.path.split("/projects/", maxsplit=1)
-        if len(server_path) == 1:
-            server_path = parsed_url.path.split("/users/", maxsplit=1)
-        if len(server_path) > 1:
-            server_path = server_path[0].strip("/")
+        path_parts = parsed_url.path.split("/")
+        pr_path_index = BitbucketServerProvider._pr_path_index(path_parts)
+        if pr_path_index is not None:
+            server_path = "/".join(path_parts[:pr_path_index]).strip("/")
             return f"{parsed_url.scheme}://{parsed_url.netloc}/{server_path}".strip("/")
         return f"{parsed_url.scheme}://{parsed_url.netloc}"
 
@@ -661,32 +695,13 @@ class BitbucketServerProvider(GitProvider):
         parsed_url = urlparse(pr_url)
 
         path_parts = parsed_url.path.strip("/").split("/")
-
-        try:
-            projects_index = path_parts.index("projects")
-        except ValueError:
-            projects_index = -1
-
-        try:
-            users_index = path_parts.index("users")
-        except ValueError:
-            users_index = -1
-
-        if projects_index == -1 and users_index == -1:
+        pr_path_index = BitbucketServerProvider._pr_path_index(path_parts)
+        if pr_path_index is None:
             raise ValueError(f"The provided URL '{pr_url}' does not appear to be a Bitbucket PR URL")
 
-        if projects_index != -1:
-            path_parts = path_parts[projects_index:]
-        else:
-            path_parts = path_parts[users_index:]
-
-        if len(path_parts) < 6 or path_parts[2] != "repos" or path_parts[4] != "pull-requests":
-            raise ValueError(
-                f"The provided URL '{pr_url}' does not appear to be a Bitbucket PR URL"
-            )
-
+        path_parts = path_parts[pr_path_index:]
         workspace_slug = path_parts[1]
-        if users_index != -1:
+        if path_parts[0] == "users":
             workspace_slug = f"~{workspace_slug}"
         repo_slug = path_parts[3]
         try:
@@ -724,6 +739,9 @@ class BitbucketServerProvider(GitProvider):
             # re-fetch to preserve a title edited during the describe run.
             pr = self._get_pr()
             self.pr = pr
+        description = self.limit_description_characters(
+            description, MAX_PR_DESCRIPTION_BITBUCKET_SERVER_LENGTH
+        )
         payload = {
             "version": pr.version,
             "description": description,

@@ -81,6 +81,19 @@ def _tokenize_like_string_request(command):
 
 
 @pytest.mark.parametrize(
+    ("command", "path"),
+    [
+        ('/ask_line --file_name="on"', "on"),
+        ("/ask_line --file_name='null'", "null"),
+        ('/ask_line --file_name="\'null\'"', "'null'"),
+    ],
+)
+def test_quoted_command_filename_preserves_literal_path(command, path):
+    assert agent_module.parse_command(command) == ["/ask_line", f"--file_name={path}"]
+    assert _tokenize_like_string_request(command) == ("/ask_line", [f"--file_name={path}"])
+
+
+@pytest.mark.parametrize(
     ("command", "expected_args"),
     [
         (
@@ -153,8 +166,8 @@ def settings_snapshot():
 async def test_string_request_applies_quoted_overrides(monkeypatch, settings_snapshot, argument, key, expected):
     review = Mock(return_value=AsyncMock())
 
-    async def run_sync(func):
-        func()
+    async def run_sync(func, *args, **kwargs):
+        return func(*args, **kwargs)
 
     monkeypatch.setattr(agent_module, "apply_repo_settings", lambda pr_url: None)
     monkeypatch.setattr(agent_module, "enforce_request_policy", lambda pr_url: None)

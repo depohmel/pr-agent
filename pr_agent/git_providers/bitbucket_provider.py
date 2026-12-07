@@ -13,6 +13,7 @@ from starlette_context import context
 from pr_agent.agent.request_policy import policy_metadata, policy_value
 
 from ..algo.file_filter import filter_ignored
+from ..algo.git_patch_processing import count_patch_lines, decode_if_bytes, split_diff_lines
 from ..algo.language_handler import is_valid_file
 from ..algo.types import EDIT_TYPE, FilePatchInfo
 from ..algo.utils import find_line_number_of_relevant_line_in_file, replace_suggestion_blocks
@@ -56,12 +57,78 @@ def _split_raw_diff(raw_diff: str) -> list[str]:
 _DIFF_HEADER_RE = re.compile(r'^diff --git ("(?:\\.|[^"\\])*"|\S+) ("(?:\\.|[^"\\])*"|\S+)$')
 
 
+def _decode_git_path(token: str) -> str | None:
+    """Decode a path taken from a diff header, undoing Git's C-style quoting."""
+    try:
+        path = ast.literal_eval(token) if token.startswith('"') else token
+        if token.startswith('"') and re.search(r"\\[0-7]{3}", token):
+            path = path.encode("latin-1").decode("utf-8")
+    except (SyntaxError, ValueError, UnicodeError):
+        return None
+    return path
+
+
+def _strip_diff_prefix(path: str) -> str:
+    """Drop the ``a/`` or ``b/`` prefix Git puts in front of a path in a file header."""
+    if path.startswith(("a/", "b/")):
+        return path[2:]
+    return path
+
+
+def _paths_from_patch_headers(patch: str) -> tuple[str, str] | None:
+    """Read the old and new paths from the rename and file headers of a patch.
+
+    A ``diff --git`` header is ambiguous when a path contains a space, but the
+    ``rename from``/``rename to`` and ``---``/``+++`` headers are not. Only the
+    lines before the first hunk are inspected, so a removed line that looks like
+    a header is not mistaken for one.
+    """
+    rename_old = rename_new = None
+    file_old = file_new = None
+    for line in patch.split("\n"):
+        line = line.removesuffix("\r")
+        if line.startswith("@@"):
+            break
+        if line.startswith("rename from "):
+            rename_old = line[len("rename from "):]
+        elif line.startswith("rename to "):
+            rename_new = line[len("rename to "):]
+        elif line.startswith("--- "):
+            file_old = line[len("--- "):].split("\t", 1)[0]
+        elif line.startswith("+++ "):
+            file_new = line[len("+++ "):].split("\t", 1)[0]
+
+    if rename_old is not None and rename_new is not None:
+        old = _decode_git_path(rename_old)
+        new = _decode_git_path(rename_new)
+        if old is None or new is None:
+            return None
+        return old, new
+
+    if file_old is None or file_new is None:
+        return None
+    old = _decode_git_path(file_old)
+    new = _decode_git_path(file_new)
+    if old is None or new is None:
+        return None
+    if old == "/dev/null":
+        old = new
+    elif new == "/dev/null":
+        new = old
+    return _strip_diff_prefix(old), _strip_diff_prefix(new)
+
+
 def _diff_header_paths(patch: str) -> tuple[str, str] | None:
     """Read the old and new paths from a Git diff header, including quoted paths."""
     header = patch.split("\n", 1)[0].rstrip("\r")
     match = _DIFF_HEADER_RE.fullmatch(header)
     if not match:
-        # Git leaves paths with spaces unquoted; with an unchanged name the header splits at its midpoint.
+        # Git leaves paths with spaces unquoted, so the header cannot be split reliably.
+        # The rename and file headers of the same patch carry the paths unambiguously.
+        paths = _paths_from_patch_headers(patch)
+        if paths is not None:
+            return paths
+        # With an unchanged name the header splits at its midpoint.
         rest = header[len("diff --git "):]
         mid = len(rest) // 2
         if rest.startswith("a/") and rest[mid:mid + 3] == " b/" and rest[2:mid] == rest[mid + 3:]:
@@ -69,13 +136,8 @@ def _diff_header_paths(patch: str) -> tuple[str, str] | None:
         return None
     paths = []
     for token in match.groups():
-        try:
-            path = ast.literal_eval(token) if token.startswith('"') else token
-            if token.startswith('"') and re.search(r"\\[0-7]{3}", token):
-                path = path.encode("latin-1").decode("utf-8")
-        except (SyntaxError, ValueError, UnicodeError):
-            return None
-        if not path.startswith(("a/", "b/")):
+        path = _decode_git_path(token)
+        if path is None or not path.startswith(("a/", "b/")):
             return None
         paths.append(path[2:])
     return paths[0], paths[1]
@@ -98,12 +160,18 @@ def _diffstat_line_count(diff, field: str) -> int | None:
     if value is None:
         return None
     try:
-        return int(value)
-    except (TypeError, ValueError):
+        count = int(value)
+    except (TypeError, ValueError, OverflowError):
         get_logger().warning(
             f"Bitbucket diffstat reported a non-numeric {field} for file {_gef_filename(diff)}"
         )
         return None
+    if count < 0 or isinstance(value, bool) or (not isinstance(value, str) and count != value):
+        get_logger().warning(
+            f"Bitbucket diffstat reported an invalid {field} for file {_gef_filename(diff)}"
+        )
+        return None
+    return count
 
 
 class BitbucketProvider(GitProvider):
@@ -165,6 +233,7 @@ class BitbucketProvider(GitProvider):
         self.incremental = incremental
         self.diff_files = None
         self.git_files = None
+        self._pending_diffstat = None
         if pr_url:
             self.set_pr(pr_url)
         self.bitbucket_comment_api_url = self.pr._BitbucketBase__data["links"]["comments"]["href"]
@@ -181,13 +250,13 @@ class BitbucketProvider(GitProvider):
                    f"{destination_commit}/.pr_agent.toml")
             response = requests.request("GET", url, headers=self.headers, timeout=get_http_request_timeout())
             if response.status_code == 200:  # found
-                settings_files.append(("local", response.text.encode('utf-8')))
+                settings_files.append(("local", decode_if_bytes(response.content).encode('utf-8')))
             elif response.status_code != 404:
                 # Don't treat error bodies (401/403/500/...) as TOML content.
                 get_logger().warning(f"Failed to load local .pr_agent.toml file, status: {response.status_code}")
         except Exception as e:
             get_logger().warning(f"Failed to load local .pr_agent.toml file, error: {e}")
-        return settings_files if settings_files else ""
+        return settings_files or ""
 
     def _get_global_settings_cache_key(self, workspace: str) -> str:
         return f"bitbucket:{workspace}"
@@ -218,7 +287,7 @@ class BitbucketProvider(GitProvider):
         if file_resp.status_code in (403, 404):  # missing file or no access -> expected, cacheable
             return ""
         file_resp.raise_for_status()
-        return file_resp.text.encode('utf-8')
+        return decode_if_bytes(file_resp.content).encode('utf-8')
 
     def get_repo_file_content(self, file_path: str, from_default_branch: bool = False):
         # Read from the PR destination (target) branch, matching the other providers,
@@ -248,7 +317,8 @@ class BitbucketProvider(GitProvider):
         if repo_git_url:
             parsed_git_url = urlparse(repo_git_url)
             scheme_and_netloc = parsed_git_url.scheme + "://" + parsed_git_url.netloc
-            repo_path = parsed_git_url.path.split('.git')[0][1:] #/<workspace>/<repo>.git -> <workspace>/<repo>
+            #/<workspace>/<repo>.git -> <workspace>/<repo>
+            repo_path = parsed_git_url.path.rstrip('/').removesuffix('.git')[1:]
             if repo_path.count('/') != 1:
                 get_logger().error(f"repo_git_url is not a valid git repo url: {repo_git_url}")
                 return ("", "")
@@ -268,12 +338,12 @@ class BitbucketProvider(GitProvider):
         original_suggestion = suggestion.get('original_suggestion', None)  # needed for diff code
         if original_suggestion:
             try:
-                existing_code = original_suggestion['existing_code'].rstrip() + "\n"
-                improved_code = original_suggestion['improved_code'].rstrip() + "\n"
+                existing_code = original_suggestion['existing_code'].rstrip(" \t\r\n") + "\n"
+                improved_code = original_suggestion['improved_code'].rstrip(" \t\r\n") + "\n"
                 diff = difflib.unified_diff(existing_code.split('\n'), improved_code.split('\n'), n=999)
                 patch_orig = "\n".join(diff)
-                patch = "\n".join(patch_orig.splitlines()[5:]).strip('\n')
-                diff_code = f"\n\n```diff\n{patch.rstrip()}\n```"
+                patch = "\n".join(split_diff_lines(patch_orig)[5:]).strip('\n').rstrip(" \t\r\n")
+                diff_code = f"\n\n```diff\n{patch}\n```"
                 body = replace_suggestion_blocks(body, diff_code)
             except Exception as e:
                 get_logger().exception(f"Bitbucket failed to get diff code for publishing, error: {e}")
@@ -304,7 +374,13 @@ class BitbucketProvider(GitProvider):
         get_logger().error(f"Bitbucket failed to publish code suggestion, error: {error}")
 
     def is_supported(self, capability: str) -> bool:
-        if capability in ['publish_inline_comments', 'get_labels', 'gfm_markdown']:
+        if capability in [
+            'get_labels',
+            'gfm_markdown',
+            'head_ci_status',
+            'head_staleness',
+            'author_human_check',
+        ]:
             return False
         if capability == "push_code":
             return not get_settings().config.restricted_mode and self._pr_head_in_base_repo()
@@ -338,24 +414,42 @@ class BitbucketProvider(GitProvider):
         self.workspace_slug, self.repo_slug, self.pr_num = self._parse_pr_url(pr_url)
         self.pr = self._get_pr()
 
+    def _collect_diffstat(self):
+        diffs = []
+        git_files = []
+        for diff in self.pr.diffstat():
+            diffs.append(diff)
+            git_files.append(_gef_filename(diff))
+        return diffs, git_files
+
     def get_files(self):
         try:
             git_files = context.get("git_files", None)
             if git_files:
                 return git_files
-            self.git_files = [_gef_filename(diff) for diff in self.pr.diffstat()]
+            diffs, git_files = self._collect_diffstat()
+            self.git_files = git_files
+            self._pending_diffstat = diffs or None
             context["git_files"] = self.git_files
             return self.git_files
         except Exception:
             if not self.git_files:
-                self.git_files = [_gef_filename(diff) for diff in self.pr.diffstat()]
+                diffs, git_files = self._collect_diffstat()
+                self.git_files = git_files
+                self._pending_diffstat = diffs or None
             return self.git_files
 
     def get_diff_files(self) -> list[FilePatchInfo]:
-        if self.diff_files:
+        # `is not None`: an empty diff is a completed result and caches like any other,
+        # so repeated calls within a command make one diffstat + diff round trip.
+        if self.diff_files is not None:
+            self._pending_diffstat = None
             return self.diff_files
 
-        diffs_original = list(self.pr.diffstat())
+        diffs_original = getattr(self, "_pending_diffstat", None)
+        self._pending_diffstat = None
+        if diffs_original is None:
+            diffs_original = list(self.pr.diffstat())
         diffs = filter_ignored(diffs_original, 'bitbucket')
         if diffs != diffs_original:
             try:
@@ -373,24 +467,15 @@ class BitbucketProvider(GitProvider):
 
         # get the pr patches
         try:
-            pr_patches = self.pr.diff()
+            diff_split = _split_raw_diff(self.pr.diff())
         except Exception as e:
-            # Try different encodings if UTF-8 fails
-            get_logger().warning(f"Failed to decode PR patch with utf-8, error: {e}")
-            encodings_to_try = ['iso-8859-1', 'latin-1', 'ascii', 'utf-16']
-            pr_patches = None
-            for encoding in encodings_to_try:
-                try:
-                    pr_patches = self.pr.diff(encoding=encoding)
-                    get_logger().info(f"Successfully decoded PR patch with encoding {encoding}")
-                    break
-                except UnicodeDecodeError:
-                    continue
+            # A file that is not UTF-8 fails the decode of the whole diff. Read it as ISO-8859-1, which maps every
+            # byte to one character, and decode each file on its own, so the other files keep their UTF-8 text.
+            get_logger().warning(
+                f"Failed to get the PR diff as UTF-8 ({type(e).__name__}: {e}), decoding each file on its own")
+            pr_patches = self.pr.diff(encoding='iso-8859-1')
+            diff_split = [decode_if_bytes(patch.encode('iso-8859-1')) for patch in _split_raw_diff(pr_patches)]
 
-            if pr_patches is None:
-                raise ValueError(f"Failed to decode PR patch with encodings {encodings_to_try}") from e
-
-        diff_split = _split_raw_diff(pr_patches)
         patches_by_path = {}
         for patch in diff_split:
             paths = _diff_header_paths(patch)
@@ -435,6 +520,7 @@ class BitbucketProvider(GitProvider):
                 invalid_files_names.append(file_path)
                 continue
 
+            content_fetch_failed = False
             try:
                 counter_valid += 1
                 if get_settings().get("bitbucket_app.avoid_full_files", False):
@@ -443,11 +529,12 @@ class BitbucketProvider(GitProvider):
                 elif counter_valid < MAX_FILES_ALLOWED_FULL // 2:  # factor 2 because bitbucket has limited API calls
                     if diff.old.get_data("links"):
                         original_file_content_str = self._get_pr_file_content(
-                            diff.old.get_data("links")['self']['href'])
+                            diff.old.get_data("links")['self']['href'], raise_on_error=True)
                     else:
                         original_file_content_str = ""
                     if diff.new.get_data("links"):
-                        new_file_content_str = self._get_pr_file_content(diff.new.get_data("links")['self']['href'])
+                        new_file_content_str = self._get_pr_file_content(
+                            diff.new.get_data("links")['self']['href'], raise_on_error=True)
                     else:
                         new_file_content_str = ""
                 else:
@@ -460,26 +547,32 @@ class BitbucketProvider(GitProvider):
                 get_logger().exception(f"Error - bitbucket failed to get file content, error: {e}")
                 original_file_content_str = ""
                 new_file_content_str = ""
+                content_fetch_failed = True
 
             # Bitbucket's diffstat carries the authoritative per-file counts, so prefer it over
             # counting the patch, field by field. The raw diff can carry no textual hunk, or a
             # truncated one, even when the diffstat reports real additions and removals, and a
             # partially populated diffstat still carries the side it does report.
-            patch_lines = diff_split[index].splitlines(keepends=True)
             lines_added = _diffstat_line_count(diff, "lines_added")
-            if lines_added is None:
-                lines_added = len([line for line in patch_lines if line.startswith('+')])
             lines_removed = _diffstat_line_count(diff, "lines_removed")
-            if lines_removed is None:
-                lines_removed = len([line for line in patch_lines if line.startswith('-')])
+            if lines_added is None or lines_removed is None:
+                patch_added, patch_removed = count_patch_lines(diff_split[index])
+                if lines_added is None:
+                    lines_added = patch_added
+                if lines_removed is None:
+                    lines_removed = patch_removed
 
+            old_path = diff.old.path
+            old_filename = old_path if old_path and old_path != file_path else None
             file_patch_canonic_structure = FilePatchInfo(
                 original_file_content_str,
                 new_file_content_str,
-                diff_split[index],
+                "" if content_fetch_failed else diff_split[index],
                 file_path,
+                old_filename=old_filename,
                 num_plus_lines=lines_added,
                 num_minus_lines=lines_removed,
+                content_fetch_failed=content_fetch_failed,
             )
 
             if diff.data['status'] == 'added':
@@ -509,6 +602,18 @@ class BitbucketProvider(GitProvider):
         except (KeyError, AttributeError, TypeError) as e:
             get_logger().warning(f"Failed to get head SHA, error: {e}")
             return ""
+
+    def get_pr_identity(self) -> dict:
+        repo = "/".join(
+            str(part) for part in (self.workspace_slug, self.repo_slug) if part
+        )
+        return {
+            "url": self.get_pr_url() or "",
+            "provider": "bitbucket",
+            "repo": repo,
+            "number": self.pr_num if self.pr_num is not None else "",
+            "head_sha": self.get_pr_head_sha(),
+        }
 
     def _get_cloud_comment(self, comment):
         if isinstance(comment, SimpleNamespace):
@@ -559,8 +664,16 @@ class BitbucketProvider(GitProvider):
 
     def remove_comment(self, comment):
         try:
-            comment_id = comment["id"] if isinstance(comment, dict) else comment
-            self.pr.delete(f"comments/{comment_id}")
+            comment = self._get_cloud_comment(comment)
+            if isinstance(comment, dict):
+                comment = comment["id"]
+            if (isinstance(comment, int) and not isinstance(comment, bool)) or (
+                isinstance(comment, str) and comment.strip()
+            ):
+                self.pr.delete(f"comments/{str(comment).strip()}")
+            else:
+                # get_issue_comments returns wrapped client objects that delete themselves.
+                comment.delete()
         except Exception as e:
             get_logger().exception(f"Failed to remove comment, error: {e}")
 
@@ -628,11 +741,17 @@ class BitbucketProvider(GitProvider):
         return True
 
     def get_line_link(self, relevant_file: str, relevant_line_start: int, relevant_line_end: int = None) -> str:
+        # Build on the canonical PR URL: _parse_pr_url also accepts a trailing slash and text after the PR number.
+        parsed_url = urlparse(self.pr_url)
+        pr_web_url = (
+            f"{parsed_url.scheme}://{parsed_url.netloc}/{self.workspace_slug}/{self.repo_slug}"
+            f"/pull-requests/{self.pr_num}"
+        )
         relevant_file = quote(relevant_file, safe="/")
         if relevant_line_start == -1:
-            link = f"{self.pr_url}/#L{relevant_file}"
+            link = f"{pr_web_url}/#L{relevant_file}"
         else:
-            link = f"{self.pr_url}/#L{relevant_file}T{relevant_line_start}"
+            link = f"{pr_web_url}/#L{relevant_file}T{relevant_line_start}"
         return link
 
     def publish_inline_comments(self, comments: list[dict]) -> bool:
@@ -658,9 +777,6 @@ class BitbucketProvider(GitProvider):
         # A partial failure must not report failure: the caller republishes the whole
         # list, which would post the already-accepted suggestions a second time.
         return published_count > 0 or publishable_count == 0
-
-    def get_title(self):
-        return self.pr.title
 
     @cache_languages
     def get_languages(self):
@@ -810,7 +926,8 @@ class BitbucketProvider(GitProvider):
             # Distinguish an unavailable file from a failed request to prevent an error response
             # body from being treated as repository instructions or changelog content.
             response.raise_for_status()
-            contents = response.text
+            # Raw files come without a charset, so response.text would decode a text/* file as ISO-8859-1.
+            contents = decode_if_bytes(response.content)
             return contents
         except Exception:
             if propagate_errors:
@@ -832,7 +949,7 @@ class BitbucketProvider(GitProvider):
         if response.status_code == 404:
             return FileContentSnapshot("", False, revision)
         response.raise_for_status()
-        return FileContentSnapshot(response.text, True, revision)
+        return FileContentSnapshot(decode_if_bytes(response.content), True, revision)
 
     def create_or_update_pr_file(
         self, file_path: str, branch: str, contents="", message="", *, expected_snapshot: FileContentSnapshot
@@ -862,18 +979,20 @@ class BitbucketProvider(GitProvider):
             "POST", url, headers=headers, data=data, files=files, timeout=get_http_request_timeout())
         response.raise_for_status()
 
-    def _get_pr_file_content(self, remote_link: str):
+    def _get_pr_file_content(self, remote_link: str, *, raise_on_error: bool = False):
         try:
             response = requests.request("GET", remote_link, headers=self.headers, timeout=get_http_request_timeout())
             if response.status_code == 404:  # not found
                 return ""
             response.raise_for_status()
-            contents = response.text
+            contents = decode_if_bytes(response.content)
             return contents
         except Exception as error:
             if isinstance(error, requests.RequestException):
                 get_logger().warning(
                     f"Failed to read {remote_link!r} ({type(error).__name__}); treating it as an empty file")
+            if raise_on_error:
+                raise
             return ""
 
     def get_commit_messages(self) -> str:
