@@ -951,6 +951,18 @@ class PRReviewer:
             state_result = getattr(self, "_review_state_result", None)
             state_changed = bool(state_result and state_result.changed)
             state_blocked = getattr(self, "_review_state_blocked", False)
+            # When a fresh review of the current head finds no key issues and no security
+            # concerns, dismiss the bot's own prior CHANGES_REQUESTED reviews so the PR
+            # can become mergeable again. Only the bot's own reviews are ever dismissed.
+            if self._review_has_no_key_issues_or_security_concerns():
+                # Guarded for providers (and test doubles) that predate the method; the
+                # GitProvider base class defines it as a no-op, so real providers always have it.
+                dismiss_stale = getattr(
+                    self.git_provider, "dismiss_stale_changes_requested_reviews", None
+                )
+                if callable(dismiss_stale):
+                    dismiss_stale()
+
             should_publish = get_settings().config.publish_output and (
                 self._should_publish_review_no_suggestions(pr_review)
                 or state_changed
@@ -1103,6 +1115,25 @@ class PRReviewer:
                 or has_unreadable_files
             )
             self._review_done = not review_failed
+
+            # Review gate: post a formal GitHub review if enabled
+            if get_settings().pr_reviewer.get("enable_review_gate", False):
+                # Check if we are using GitHub provider
+                if self.git_provider.__class__.__name__ == "GithubProvider":
+                    event, body = self._get_review_gate_decision()
+                    if event == "APPROVE":
+                        try:
+                            self.git_provider.create_review(event="APPROVE")
+                            get_logger().info("Review gate: APPROVED")
+                        except Exception as e:
+                            get_logger().exception(f"Failed to post APPROVE review: {e}")
+                    elif event == "REQUEST_CHANGES":
+                        try:
+                            self.git_provider.request_changes(body)
+                            get_logger().info("Review gate: REQUEST_CHANGES")
+                        except Exception as e:
+                            get_logger().exception(f"Failed to post REQUEST_CHANGES review: {e}")
+
         except Exception as e:
             review_error = e
             review_failed = True
@@ -1545,6 +1576,22 @@ class PRReviewer:
         if self._review_commit is not None:
             return self._review_has_findings
         return t("review.no_major_issues") not in pr_review
+
+    def _review_has_no_key_issues_or_security_concerns(self) -> bool:
+        """Return True when the parsed review found no key issues and no security concerns.
+
+        Mirrors the same heuristic used by ``set_review_labels``: an empty/
+        missing ``key_issues_to_review`` list and a ``security_concerns`` string
+        that does not contain "yes" or "true".
+        """
+        review = (getattr(self, "review_data", None) or {}).get("review") or {}
+        key_issues = review.get("key_issues_to_review")
+        has_key_issues = bool(key_issues) if isinstance(key_issues, list) else False
+        security_concerns = review.get("security_concerns") or ""
+        has_security = (
+            "yes" in security_concerns.lower() or "true" in security_concerns.lower()
+        )
+        return not has_key_issues and not has_security
 
     async def _prepare_prediction(self, model: str) -> None:
         if not hasattr(self, "_chunked_primary_model"):
@@ -2254,6 +2301,9 @@ class PRReviewer:
 
         if self._prepare_cancelled():
             return ""
+        # Store the parsed data for potential use in the review gate
+        self.parsed_review_data = data
+
         self._prepare_review_finding_state(data)
         # Inline publication returns a pruned copy; the external sinks get the complete review, as /improve's do.
         complete_data = data
@@ -2407,6 +2457,69 @@ class PRReviewer:
             markdown_text = ""
 
         return markdown_text
+    def _get_review_gate_decision(self):
+        """
+        Determine the review gate decision based on the parsed review data.
+        Returns a tuple (event, body) where event is either "APPROVE" or "REQUEST_CHANGES",
+        and body is the review body (for REQUEST_CHANGES) or None (for APPROVE).
+        Returns (None, None) if the gate is disabled or if we cannot determine.
+        """
+        if not get_settings().pr_reviewer.get("enable_review_gate", False):
+            return (None, None)
+
+        review_data = getattr(self, 'parsed_review_data', {})
+        review_section = review_data.get('review', {})
+        key_issues = review_section.get('key_issues_to_review', [])
+        security_concerns = review_section.get('security_concerns', '')
+
+        # Normalize key_issues: treat None, empty string, "[]", "{}" as empty list.
+        # Also, if it's a string that is not one of the empty representations, we wrap it in a
+        # list to avoid iterating over characters.
+        if key_issues is None:
+            key_issues = []
+        elif isinstance(key_issues, str):
+            stripped = key_issues.strip()
+            if stripped in ["", "[]", "{}"]:
+                key_issues = []
+            else:
+                # Wrap the string in a list so we can iterate safely (one element)
+                key_issues = [key_issues]
+        elif not isinstance(key_issues, list):
+            # If it's not a list or string, wrap in a list (e.g., if it's a dict, int, etc.)
+            key_issues = [key_issues]
+
+        # Normalize security_concerns to string safely
+        if security_concerns is None:
+            security_concerns_str = ''
+        else:
+            security_concerns_str = str(security_concerns)
+        security_concerns_bool = 'yes' in security_concerns_str.lower() or 'true' in security_concerns_str.lower()
+
+        if not key_issues and not security_concerns_bool:
+            return ("APPROVE", None)
+        else:
+            # Prepare a summary of the issues
+            issue_summary = []
+            if key_issues:
+                issue_summary.append("### Key Issues Found")
+                for issue in key_issues:
+                    if isinstance(issue, dict):
+                        relevant_file = issue.get('relevant_file', 'N/A')
+                        issue_header = issue.get('issue_header', 'Issue')
+                        issue_content = issue.get('issue_content', 'No description')
+                        issue_summary.append(f"- **{issue_header}** ({relevant_file}): {issue_content}")
+                    else:
+                        # If it's not a dict, convert to string
+                        issue_summary.append(f"- {str(issue)}")
+            if security_concerns_bool:
+                issue_summary.append("\n### Security Concern")
+                issue_summary.append("The review flagged a possible security concern that needs to be addressed.")
+
+            body = "\n".join(issue_summary)
+            if not body:
+                body = "The review found issues that need to be addressed before merging."
+            return ("REQUEST_CHANGES", body)
+
 
     def _prepare_cancelled(self) -> bool:
         event = getattr(self, "_prepare_cancel_event", None)

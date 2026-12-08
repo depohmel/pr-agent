@@ -158,6 +158,11 @@ claude_adaptive_thinking_models_override = []
 # When non-empty, this list fully replaces the built-in defaults (see CLAUDE_EXTENDED_THINKING_MODELS
 # in pr_agent/algo/__init__.py). Leave empty to use the defaults.
 claude_extended_thinking_models_override = []
+
+# Nemotron reasoning models (LiteLLM model names) that need a system prompt trigger
+# to enable reasoning mode. The trigger text is prepended to the system prompt.
+nemotron_reasoning_models = ["openai/large", "openai/large-reviewer"]
+nemotron_reasoning_trigger = "detailed thinking on"
 # Infer branch issues on GitHub and same-project GitLab (`123-...`); false disables. See https://docs.pr-agent.ai/core-abilities/fetching_ticket_context/.
 extract_issue_from_branch = true
 # Optional: custom regex with one or more capturing groups for the issue number (validated at runtime); only the
@@ -231,6 +236,8 @@ enable_review_coverage_footer=true # Publish warnings about skipped or clipped f
 # into chunks, review each chunk, and merge the per-chunk results into one review.
 enable_large_pr_chunking=false
 max_number_of_calls=3 # maximum number of chunk review calls, used only when enable_large_pr_chunking is true
+# review gate
+enable_review_gate = false # When true, the reviewer will post a formal GitHub review (APPROVE or REQUEST_CHANGES) based on the verdict.
 
 [pr_description] # /describe #
 publish_labels=false
