@@ -89,6 +89,9 @@ REPO_HOST_ONLY_KEYS_BY_SECTION = {
     # Verdict bounds and sensitive-path patterns must come from host configuration: repo files
     # must not weaken the checks that gate a no_concerns_found recommendation.
     "pr_reviewer": frozenset({
+        # Fork delta: same rationale as the CLI list - only the host operator may enable the
+        # review gate that posts formal reviews with the host's credentials.
+        "enable_review_gate",
         "extra_risky_shapes", "max_changed_lines", "publish_error_details", "require_artifact_findings",
         "sensitive_paths", "structural_reach_input_file",
     }),
@@ -145,6 +148,11 @@ REPO_HOST_ONLY_KEYS_BY_SECTION = {
         "global_settings_repo",
         "use_group_settings_file",
         "http_request_timeout",
+        # Fork delta: the Nemotron reasoning model list and trigger text choose which models
+        # get a system-prompt trigger and how it is worded; only the host operator may pick
+        # them, so a reviewed repository's .pr_agent.toml must not retarget them.
+        "nemotron_reasoning_models",
+        "nemotron_reasoning_trigger",
         "repo_context_max_sibling_files",
         "repo_context_sibling_namespaces",
         "repo_context_sibling_repos",
@@ -210,6 +218,10 @@ CLI_HOST_ONLY_KEYS_BY_SECTION = {
         "enable_custom_labels",
         "fallback_models",
         "include_pr_labels",
+        # Fork delta: host operator settings; comment arguments must not retarget the
+        # Nemotron reasoning trigger or list models.
+        "nemotron_reasoning_models",
+        "nemotron_reasoning_trigger",
         "num_retries",
         "output_relevant_configurations",
         "reasoning_effort",
@@ -232,6 +244,10 @@ CLI_HOST_ONLY_KEYS_BY_SECTION = {
     "pr_reviewer": frozenset({
         "enable_large_pr_chunking",
         "enable_risk_checks",
+        # Fork delta: the review gate posts a formal APPROVE/REQUEST_CHANGES review with the
+        # host's credentials, so only the host operator may switch it on; a PR comment
+        # (/review --pr_reviewer.enable_review_gate=true) must not be able to do so.
+        "enable_review_gate",
         "extra_risky_shapes",
         "max_changed_lines",
         "max_commits_per_review",
