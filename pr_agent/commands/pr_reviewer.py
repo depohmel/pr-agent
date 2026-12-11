@@ -2057,12 +2057,18 @@ class PRReviewer:
 
     @staticmethod
     def _load_review_yaml(prediction: str) -> dict:
-        return load_yaml(prediction.strip(),
+        data = load_yaml(prediction.strip(),
                          keys_fix_yaml=["ticket_compliance_check", "estimated_effort_to_review_[1-5]:", "risk_level:",
                                         "merge_recommendation:", "security_concerns:", "key_issues_to_review:",
                                         "relevant_file:", "relevant_line:", "suggestion:", "existing_code:",
                                         "improved_code:"],
-                        first_key='review', last_key='security_concerns')
+                         first_key='review', last_key='security_concerns')
+        # Hoist a security_concerns key some models dedent to the top level; a nested value always wins.
+        if (isinstance(data, dict)
+                and isinstance(data.get("review"), dict)
+                and "security_concerns" in data):
+            data["review"].setdefault("security_concerns", data.pop("security_concerns"))
+        return data
 
     def _validate_review_schema(self, data: object) -> bool:
         is_valid = True
