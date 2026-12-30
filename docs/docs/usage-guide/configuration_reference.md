@@ -354,6 +354,7 @@ _This section only documents commented-out examples; see the [TOML source](https
 | `try_fix_invalid_inline_comments` | true |  |
 | `ignore_bot_pr` | true |  |
 | `publish_as_check_run` | false | when true, publish review/description/improve output as GitHub Checks instead of PR comments |
+| `auto_resolve_own_threads_on_approval` | false | When true, resolve the bot's own unresolved review threads after submitting an APPROVED review. Only threads whose root comment was authored by the bot itself are resolved; human-authored threads are never touched. Useful with branch protection requiring all conversations resolved. |
 
 
 ## `[github_action_config]` {#github_action_config}
