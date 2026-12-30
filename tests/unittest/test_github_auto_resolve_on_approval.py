@@ -22,6 +22,8 @@ class _FakeRequester:
         self.calls = []
         self._responses = list(responses)
 
+    graphql_url = "/graphql"
+
     def requestJson(self, method, url, input=None):
         self.calls.append((method, url, input))
         response = self._responses.pop(0)
@@ -65,7 +67,9 @@ def _comment(node_id, login):
 def _make_provider(review_state, threads, resolve_responses, comments, flag):
     requester = _FakeRequester(list(resolve_responses))
     pr = SimpleNamespace(
-        create_review=lambda body=None, event=None, commit=None, comments=None: SimpleNamespace(state=review_state),
+        create_review=lambda body=None, event=None, commit=None, comments=None: SimpleNamespace(
+            state=review_state, user=SimpleNamespace(login="pr-agent[bot]")
+        ),
         get_comments=lambda: comments,
     )
     provider = GithubProvider.__new__(GithubProvider)
@@ -75,7 +79,9 @@ def _make_provider(review_state, threads, resolve_responses, comments, flag):
     provider.pr = pr
     provider.github_client = SimpleNamespace(_Github__requester=requester)
     provider._agent_login = lambda: "pr-agent[bot]"
-    provider.is_comment_authored_by_pr_agent = lambda comment: comment.user.login == "pr-agent[bot]"
+    provider.is_comment_authored_by_pr_agent = lambda comment: getattr(
+        getattr(comment, "user", None), "login", None
+    ) == "pr-agent[bot]"
     monkey_settings = SimpleNamespace(github=SimpleNamespace(auto_resolve_own_threads_on_approval=flag))
     return provider, requester, monkey_settings
 
@@ -183,6 +189,11 @@ def test_auto_approve_resolves_own_threads_when_flag_enabled(monkeypatch):
         flag=True,
     )
     _patch_settings(monkeypatch, settings)
+    provider._pr_revision_loaded = ("aaa111", "base-sha", 3)
+    provider._get_pr = lambda: SimpleNamespace(
+        head=SimpleNamespace(sha="aaa111"), base=SimpleNamespace(sha="base-sha")
+    )
+    provider._get_repo = lambda: SimpleNamespace(get_commit=lambda sha: SimpleNamespace(sha=sha))
 
     assert provider.auto_approve() is True
     mutation_calls = [

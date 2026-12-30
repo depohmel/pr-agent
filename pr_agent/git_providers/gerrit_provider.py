@@ -1,4 +1,5 @@
 import json
+import math
 import pathlib
 import posixpath
 import re
@@ -7,66 +8,128 @@ import stat
 import string
 import subprocess
 import uuid
-from collections import Counter, namedtuple
+from collections import namedtuple
 from pathlib import Path
 from tempfile import mkdtemp
-from typing import Optional
 
 import requests
 import urllib3.util
 from git import Repo
 
 from pr_agent.agent.request_policy import policy_metadata
-from pr_agent.algo.file_filter import filter_ignored
-from pr_agent.algo.language_handler import build_language_file_matcher
+from pr_agent.algo.file_filter import filter_ignored, filter_ignored_with_status
+from pr_agent.algo.git_patch_processing import count_patch_lines
+from pr_agent.algo.language_handler import partition_files_by_language_filter
+from pr_agent.algo.token_budget import clip_tokens
 from pr_agent.algo.types import EDIT_TYPE, FilePatchInfo
 from pr_agent.config_loader import get_settings
-from pr_agent.git_providers.git_provider import GitProvider, cache_languages, redact_credentials
-from pr_agent.git_providers.local_git_provider import PullRequestMimic
+from pr_agent.git_providers.git_provider import (
+    GitProvider,
+    _clone_authorization_header,
+    cache_languages,
+    get_git_ssl_env,
+    redact_credentials,
+)
+from pr_agent.git_providers.local_git_provider import PullRequestMimic, read_diff_side
 from pr_agent.git_providers.request_timeout import get_http_request_timeout
 from pr_agent.log import get_logger
 
+DEFAULT_GERRIT_COMMAND_TIMEOUT = 120.0
 
-def _call(*command, **kwargs) -> (int, str, str):
-    res = subprocess.run(
-        command,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        check=True,
-        **kwargs,
-    )
+
+class GerritCommandTimeoutError(TimeoutError):
+    """A direct Gerrit child exceeded its configured deadline."""
+
+
+def _get_command_timeout() -> float:
+    value = get_settings().get("gerrit.command_timeout_seconds", DEFAULT_GERRIT_COMMAND_TIMEOUT)
+    try:
+        timeout = 0.0 if isinstance(value, bool) else float(value)
+    except (TypeError, ValueError, OverflowError):
+        timeout = 0.0
+    if not math.isfinite(timeout) or timeout <= 0:
+        get_logger().warning("Ignoring invalid gerrit.command_timeout_seconds; using the default")
+        return DEFAULT_GERRIT_COMMAND_TIMEOUT
+    return timeout
+
+
+def _call(*command, operation: str, **kwargs) -> str:
+    timeout = _get_command_timeout()
+    try:
+        res = subprocess.run(
+            command,
+            capture_output=True,
+            check=True,
+            timeout=timeout,
+            **kwargs,
+        )
+    except subprocess.TimeoutExpired:
+        raise GerritCommandTimeoutError(f"Gerrit {operation} timed out after {timeout:g} seconds") from None
     return res.stdout.decode()
+
+
+def _git_url_and_env(url) -> tuple[str, dict[str, str]]:
+    """Keep Gerrit clone credentials out of Git's argv and stored remote URL."""
+    parsed = urllib3.util.parse_url(str(url))
+    if ":" not in (parsed.auth or ""):
+        return str(parsed), get_git_ssl_env()
+
+    username = parsed.auth.partition(":")[0]
+    clean_auth = username or None
+    env = get_git_ssl_env()
+    if parsed.scheme in ("http", "https"):
+        authorization = _clone_authorization_header(str(parsed))
+        if authorization:
+            config_count = int(env.get("GIT_CONFIG_COUNT", "0"))
+            env.update({
+                f"GIT_CONFIG_KEY_{config_count}": "http.extraHeader",
+                f"GIT_CONFIG_VALUE_{config_count}": authorization,
+                "GIT_CONFIG_COUNT": str(config_count + 1),
+            })
+        clean_auth = None
+
+    return str(parsed._replace(auth=clean_auth)), env
+
+
+def _ssh_destination(url) -> str:
+    """Return the Gerrit SSH user and host without any password component."""
+    auth = getattr(url, "auth", None) or ""
+    username = auth.partition(":")[0]
+    return f"{username}@{url.host}" if username else url.host
 
 
 def clone(url, directory):
     get_logger().info("Cloning {} to {}", redact_credentials(url), directory)
-    stdout = _call('git', 'clone', "--depth", "1", url, directory)
+    clean_url, env = _git_url_and_env(url)
+    stdout = _call('git', 'clone', "--depth", "1", clean_url, directory,
+                   operation="clone", env=env)
     get_logger().info(stdout)
 
 
 def fetch(url, refspec, cwd):
     get_logger().info("Fetching {} {}", redact_credentials(url), refspec)
+    clean_url, env = _git_url_and_env(url)
     stdout = _call(
-        'git', 'fetch', '--depth', '2', url, refspec,
-        cwd=cwd
+        'git', 'fetch', '--depth', '2', clean_url, refspec,
+        cwd=cwd, operation="fetch", env=env
     )
     get_logger().info(stdout)
 
 
 def checkout(cwd):
     get_logger().info("Checking out")
-    stdout = _call('git', 'checkout', "FETCH_HEAD", cwd=cwd)
+    stdout = _call('git', 'checkout', "FETCH_HEAD", cwd=cwd, operation="checkout")
     get_logger().info(stdout)
 
 
 def show(*args, cwd=None):
     get_logger().info("Show")
-    return _call('git', 'show', *args, cwd=cwd)
+    return _call('git', 'show', *args, cwd=cwd, operation="show")
 
 
 def diff(*args, cwd=None):
     get_logger().info("Diff")
-    patch = _call('git', 'diff', *args, cwd=cwd)
+    patch = _call('git', 'diff', *args, cwd=cwd, operation="diff")
     if not patch:
         get_logger().warning("No changes found")
         return
@@ -75,7 +138,7 @@ def diff(*args, cwd=None):
 
 def reset_local_changes(cwd):
     get_logger().info("Reset local changes")
-    _call('git', 'checkout', "--force", cwd=cwd)
+    _call('git', 'checkout', "--force", cwd=cwd, operation="reset")
 
 
 def add_comment(url: urllib3.util.Url, refspec, message):
@@ -84,11 +147,11 @@ def add_comment(url: urllib3.util.Url, refspec, message):
     return _call(
         "ssh",
         "-p", str(url.port),
-        f"{url.auth}@{url.host}",
+        _ssh_destination(url),
         "gerrit", "review",
         "--message", message,
         # "--code-review", score,
-        f"{patchset},{changenum}",
+        f"{patchset},{changenum}", operation="review",
     )
 
 
@@ -97,11 +160,11 @@ def list_comments(url: urllib3.util.Url, refspec):
     stdout = _call(
         "ssh",
         "-p", str(url.port),
-        f"{url.auth}@{url.host}",
+        _ssh_destination(url),
         "gerrit", "query",
         "--comments",
         "--current-patch-set", patchset,
-        "--format", "JSON",
+        "--format", "JSON", operation="query",
     )
     change_set, *_ = stdout.splitlines()
     return json.loads(change_set)["currentPatchSet"]["comments"]
@@ -181,7 +244,7 @@ def adopt_to_gerrit_message(message):
 def add_suggestion(src_filename, context: str, start, end: int):
     # Rewrite the file in place with its own line endings, so the patch built from
     # `git diff` holds only the suggestion: no CRLF-to-LF rewrite and no mode change.
-    with open(src_filename, "r", encoding="utf-8", newline="") as src:
+    with open(src_filename, encoding="utf-8", newline="") as src:
         lines = src.readlines()
     # Match the ending of the first replaced line, falling back to the first line.
     anchor = lines[start - 1] if 0 < start <= len(lines) else (lines[0] if lines else "")
@@ -259,6 +322,19 @@ class GerritProvider(GitProvider):
         """
         return self.repo.branches[0].name
 
+    def get_pr_identity(self) -> dict:
+        number = ""
+        match = re.fullmatch(r"refs/changes/\d{2}/(\d+)/\d+", self.refspec)
+        if match:
+            number = int(match.group(1))
+        return {
+            "url": self.get_pr_url() or "",
+            "provider": "gerrit",
+            "repo": self.project or "",
+            "number": number,
+            "head_sha": self.repo.head.commit.hexsha if self.repo else "",
+        }
+
     def get_issue_comments(self) -> list:
         Comment = namedtuple('Comment', ['body'])
         return [Comment(c['message']) for c in list_comments(self.parsed_url, self.refspec)]
@@ -267,7 +343,7 @@ class GerritProvider(GitProvider):
         raise NotImplementedError(
             'Getting labels is not implemented for the gerrit provider')
 
-    def add_eyes_reaction(self, issue_comment_id: int, disable_eyes: bool = False) -> Optional[int]:
+    def add_eyes_reaction(self, issue_comment_id: int, disable_eyes: bool = False) -> int | None:
         raise NotImplementedError(
             'Adding reactions is not implemented for the gerrit provider')
 
@@ -276,7 +352,11 @@ class GerritProvider(GitProvider):
             'Removing reactions is not implemented for the gerrit provider')
 
     def get_commit_messages(self) -> str:
-        return self.repo.head.commit.message
+        commit_message = self.repo.head.commit.message
+        max_tokens = get_settings().get("CONFIG.MAX_COMMITS_TOKENS", None)
+        if max_tokens:
+            commit_message = clip_tokens(commit_message, max_tokens)
+        return commit_message
 
     @staticmethod
     def _resolve_settings_entry(settings_tree, settings_path):
@@ -346,24 +426,12 @@ class GerritProvider(GitProvider):
     def get_diff_files(self) -> list[FilePatchInfo]:
         # Apply ignore rules at call time: __init__ reads the diff before repository
         # settings are loaded.
-        diffs = filter_ignored(self._get_commit_diffs(), 'gerrit')
+        diffs, ignore_complete = filter_ignored_with_status(self._get_commit_diffs(), 'gerrit')
 
         diff_files = []
         for diff_item in diffs:
             filename = diff_item.b_path or diff_item.a_path
-            try:
-                if diff_item.a_blob is not None:
-                    original_file_content_str = diff_item.a_blob.data_stream.read().decode("utf-8")
-                else:
-                    original_file_content_str = ""  # empty file
-                if diff_item.b_blob is not None:
-                    new_file_content_str = diff_item.b_blob.data_stream.read().decode("utf-8")
-                else:
-                    new_file_content_str = ""  # empty file
-                patch = diff_item.diff.decode("utf-8")
-            except UnicodeDecodeError as e:
-                get_logger().warning(f"Skipping non-UTF-8 file in Gerrit diff: {filename!r} ({e})")
-                continue
+            old_filename = None if diff_item.a_path == diff_item.b_path else diff_item.a_path
             edit_type = EDIT_TYPE.MODIFIED
             if diff_item.new_file:
                 edit_type = EDIT_TYPE.ADDED
@@ -371,19 +439,39 @@ class GerritProvider(GitProvider):
                 edit_type = EDIT_TYPE.DELETED
             elif diff_item.renamed_file:
                 edit_type = EDIT_TYPE.RENAMED
+            try:
+                original_file_content_str = read_diff_side(diff_item.a_blob)
+                new_file_content_str = read_diff_side(diff_item.b_blob)
+                patch = diff_item.diff.decode("utf-8")
+            except UnicodeDecodeError as e:
+                # Keep the file in the inventory: the shared diff renderer shows a manual-review
+                # notice for it. Dropping it would make the review look complete without it.
+                get_logger().warning(f"Could not decode non-UTF-8 file in Gerrit diff: {filename!r} ({e})")
+                diff_files.append(FilePatchInfo(
+                    base_file="",
+                    head_file="",
+                    patch="",
+                    filename=filename,
+                    edit_type=edit_type,
+                    old_filename=old_filename,
+                    content_fetch_failed=True,
+                ))
+                continue
+            num_plus_lines, num_minus_lines = count_patch_lines(patch)
             diff_files.append(
                 FilePatchInfo(
                     original_file_content_str,
                     new_file_content_str,
                     patch,
                     filename,
+                    num_plus_lines=num_plus_lines,
+                    num_minus_lines=num_minus_lines,
                     edit_type=edit_type,
-                    old_filename=None
-                    if diff_item.a_path == diff_item.b_path
-                    else diff_item.a_path
+                    old_filename=old_filename
                 )
             )
         self.diff_files = diff_files
+        self.filtered_diff_file_names = partition_files_by_language_filter(diff_files)[1] if ignore_complete else []
         return diff_files
 
     def get_files(self):
@@ -401,21 +489,9 @@ class GerritProvider(GitProvider):
         Calculate percentage of languages in repository. Used for hunk
         prioritisation.
         """
-        lang_map = get_settings().get("language_extension_map_org", {}) or {}
-        get_language = build_language_file_matcher(lang_map)
-
-        # Get all files in repository
-        filepaths = [Path(item.path) for item in
-                     self.repo.tree().traverse() if item.type == 'blob']
-        # Identify language by filename and count
-        lang_count = Counter()
-        for filepath in filepaths:
-            language = get_language(filepath.name)
-            if language:
-                lang_count[language] += 1
-        # Convert counts to percentages
-        total = sum(lang_count.values()) or 1
-        return {lang: count / total * 100 for lang, count in lang_count.items()}
+        return self._language_percentages(
+            Path(item.path).name for item in self.repo.tree().traverse() if item.type == 'blob'
+        )
 
     def get_pr_description_full(self):
         return self.repo.head.commit.message
@@ -426,10 +502,11 @@ class GerritProvider(GitProvider):
     def is_supported(self, capability: str) -> bool:
         if capability in [
             # 'get_issue_comments',
-            'create_inline_comment',
-            'publish_inline_comments',
             'get_labels',
-            'gfm_markdown'
+            'gfm_markdown',
+            'head_ci_status',
+            'head_staleness',
+            'author_human_check',
         ]:
             return False
         return True
@@ -481,6 +558,11 @@ class GerritProvider(GitProvider):
                     raise ValueError("refuses to write through a symlink or into git metadata")
             except ValueError:
                 get_logger().warning(f"Skipping suggestion with path traversal: {suggestion['relevant_file']}")
+                continue
+            # add_suggestion keeps lines[end:], so an inverted range would repeat lines.
+            # Gerrit, unlike Gitea and CodeCommit, needs the end line: without it the
+            # suggestion is written and then the whole file is repeated.
+            if suggestion.get("relevant_lines_end") is None or not self._is_valid_code_suggestion(suggestion):
                 continue
 
             publishable_count += 1
@@ -585,4 +667,4 @@ class GerritProvider(GitProvider):
         pass
 
     def get_pr_branch(self):
-        return self.repo.head
+        return ""

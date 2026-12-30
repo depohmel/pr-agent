@@ -37,6 +37,30 @@ def test_run_command_preserves_quoted_arguments(monkeypatch, command, expected_c
     assert args.rest == expected_args
 
 
+@pytest.mark.parametrize(
+    ("command", "expected_args"),
+    [
+        (
+            "/review --ignore.glob=\"['*.py', '*.lock']\"",
+            ["--ignore.glob=['*.py', '*.lock']"],
+        ),
+        (
+            "/review --pr_reviewer.extra_instructions='be concise please'",
+            ['--pr_reviewer.extra_instructions="be concise please"'],
+        ),
+    ],
+)
+def test_parse_command_keeps_quoted_lists_as_lists(command, expected_args):
+    parsed = agent_module.parse_command(command)
+    assert parsed[0].lstrip("/") == "review"
+    assert parsed[1:] == expected_args
+
+
+def test_prepare_command_applies_quoted_list_as_list(settings_snapshot):
+    agent_module.prepare_command("/review --ignore.glob=\"['*.py', '*.lock']\"")
+    assert settings_snapshot.get("ignore.glob") == ["*.py", "*.lock"]
+
+
 def test_run_command_rejects_unclosed_quote_before_dispatch(monkeypatch):
     run = Mock()
     monkeypatch.setattr(cli, "run", run)
@@ -54,6 +78,19 @@ def _tokenize_like_string_request(command):
     lexer.commenters = ''
     action, *args = list(lexer)
     return action, agent_module._reencode_quoted_setting_args(command, args)
+
+
+@pytest.mark.parametrize(
+    ("command", "path"),
+    [
+        ('/ask_line --file_name="on"', "on"),
+        ("/ask_line --file_name='null'", "null"),
+        ('/ask_line --file_name="\'null\'"', "'null'"),
+    ],
+)
+def test_quoted_command_filename_preserves_literal_path(command, path):
+    assert agent_module.parse_command(command) == ["/ask_line", f"--file_name={path}"]
+    assert _tokenize_like_string_request(command) == ("/ask_line", [f"--file_name={path}"])
 
 
 @pytest.mark.parametrize(
@@ -82,6 +119,18 @@ def _tokenize_like_string_request(command):
         (
             '/ask what does "#123" do?',
             ["what", "does", "#123", "do?"],
+        ),
+        (
+            '/review --pr_reviewer.extra_instructions="true" --pr_reviewer.extra_instructions=true',
+            ['--pr_reviewer.extra_instructions="true"', '--pr_reviewer.extra_instructions=true'],
+        ),
+        (
+            '/review --pr_reviewer.extra_instructions=true --pr_reviewer.extra_instructions="true"',
+            ['--pr_reviewer.extra_instructions=true', '--pr_reviewer.extra_instructions="true"'],
+        ),
+        (
+            "/review --pr_reviewer.extra_instructions='be strict' --pr_reviewer.extra_instructions=\"true\"",
+            ["--pr_reviewer.extra_instructions='be", "strict'", '--pr_reviewer.extra_instructions="true"'],
         ),
     ],
 )
@@ -117,8 +166,8 @@ def settings_snapshot():
 async def test_string_request_applies_quoted_overrides(monkeypatch, settings_snapshot, argument, key, expected):
     review = Mock(return_value=AsyncMock())
 
-    async def run_sync(func):
-        func()
+    async def run_sync(func, *args, **kwargs):
+        return func(*args, **kwargs)
 
     monkeypatch.setattr(agent_module, "apply_repo_settings", lambda pr_url: None)
     monkeypatch.setattr(agent_module, "enforce_request_policy", lambda pr_url: None)
