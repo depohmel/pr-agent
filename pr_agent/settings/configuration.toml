@@ -334,6 +334,8 @@ base_url = "https://api.github.com"
 try_fix_invalid_inline_comments = true
 ignore_bot_pr = true
 publish_as_check_run = false # when true, publish review/description output as GitHub Checks instead of PR comments
+# When true, resolve the bot's own unresolved review threads after an APPROVED review; human-authored threads are never touched
+auto_resolve_own_threads_on_approval = false
 
 [github_action_config]
 # auto_review = true    # set as env var in .github/workflows/pr-agent.yaml

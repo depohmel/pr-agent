@@ -1689,38 +1689,83 @@ class GithubProvider(GitProvider):
                 get_logger().warning(f"No thread found for comment {comment_id}")
                 return False
 
-            # Resolve the thread
-            mutation = f"""
-            mutation {{
-                resolveReviewThread(input: {{threadId: "{thread_id}"}}) {{
-                    thread {{
-                        isResolved
-                    }}
-                }}
-            }}
-            """
-            resolve_tuple = self._post_graphql(mutation)
-            if not isinstance(resolve_tuple, tuple) or len(resolve_tuple) != 3:
-                get_logger().error(f"Unexpected mutation response format for thread {thread_id}: {type(resolve_tuple)}")
-                return False
-            resolve_json = json.loads(resolve_tuple[2])
-            errors = resolve_json.get("errors")
-            if errors:
-                get_logger().error(f"GraphQL errors resolving thread {thread_id}: {errors}")
-                return False
-            is_resolved = (resolve_json.get("data", {}).get("resolveReviewThread", {})
-                           .get("thread", {}).get("isResolved", False))
-            if not is_resolved:
-                get_logger().warning(
-                    f"Resolve mutation returned isResolved=false for thread "
-                    f"{thread_id} — possible permission issue"
-                )
-                return False
-            get_logger().info(f"Resolved review thread {thread_id}")
-            return True
+            return self._resolve_review_thread(thread_id)
         except (GithubException, RequestException, RuntimeError, ValueError, KeyError, TypeError, AttributeError) as e:
             get_logger().exception(f"Failed to resolve comment thread: {e}")
             return False
+
+    def _resolve_review_thread(self, thread_id: str) -> bool:
+        """Resolve a single review thread by node id; never raises, returns success."""
+        mutation = f"""
+        mutation {{
+            resolveReviewThread(input: {{threadId: "{thread_id}"}}) {{
+                thread {{
+                    isResolved
+                }}
+            }}
+        }}
+        """
+        resolve_tuple = self._post_graphql(mutation)
+        if not isinstance(resolve_tuple, tuple) or len(resolve_tuple) != 3:
+            get_logger().error(f"Unexpected mutation response format for thread {thread_id}: {type(resolve_tuple)}")
+            return False
+        resolve_json = json.loads(resolve_tuple[2])
+        errors = resolve_json.get("errors")
+        if errors:
+            get_logger().error(f"GraphQL errors resolving thread {thread_id}: {errors}")
+            return False
+        is_resolved = (resolve_json.get("data", {}).get("resolveReviewThread", {})
+                       .get("thread", {}).get("isResolved", False))
+        if not is_resolved:
+            get_logger().warning(
+                f"Resolve mutation returned isResolved=false for thread "
+                f"{thread_id} — possible permission issue"
+            )
+            return False
+        get_logger().info(f"Resolved review thread {thread_id}")
+        return True
+
+    def _resolve_own_threads_on_approval(self) -> int:
+        """Resolve the bot's own unresolved review threads after submitting an APPROVED review.
+
+        Only threads whose root comment was authored by the bot itself are resolved — human-
+        authored threads are never touched. Errors are logged but never fail the approval.
+        Returns the number of threads resolved.
+        """
+        try:
+            agent_login = self._agent_login()
+            if not agent_login:
+                get_logger().warning("Cannot resolve own threads on approval: GitHub identity is unknown")
+                return 0
+            resolved_count = 0
+            by_node_id = {
+                getattr(comment, "node_id", None): comment for comment in self.pr.get_comments()
+            }
+            for thread in self._review_thread_nodes():
+                if thread.get("isResolved"):
+                    continue
+                nodes = (thread.get("comments") or {}).get("nodes") or []
+                root_node_id = nodes[0].get("id") if nodes else None
+                if not root_node_id:
+                    continue
+                root_comment = by_node_id.get(root_node_id)
+                if root_comment is None:
+                    continue
+                try:
+                    if not self.is_comment_authored_by_pr_agent(root_comment):
+                        continue
+                except RuntimeError:
+                    continue
+                if self._resolve_review_thread(thread["id"]):
+                    resolved_count += 1
+            if resolved_count:
+                get_logger().info(
+                    f"Resolved {resolved_count} bot-authored review thread(s) after approval"
+                )
+            return resolved_count
+        except (GithubException, RequestException, RuntimeError, ValueError, KeyError, TypeError, AttributeError) as e:
+            get_logger().exception(f"Failed to resolve own threads on approval: {e}")
+            return 0
 
     def _publish_inline_comments_fallback_with_verification(self, comments: list[dict]):
         """
@@ -2872,6 +2917,8 @@ class GithubProvider(GitProvider):
                 except (GithubException, RequestException) as e:
                     get_logger().error(f"An approval of a moved pull request is still in place, error: {e}")
                 return False
+            if get_settings().github.auto_resolve_own_threads_on_approval:
+                self._resolve_own_threads_on_approval()
             return True
         except (GithubException, RequestException, AttributeError) as e:
             get_logger().exception(f"Failed to auto-approve, error: {e}")
@@ -3270,7 +3317,11 @@ class GithubProvider(GitProvider):
         """
         try:
             res = self.pr.create_review(body=body, event=event)
-            return getattr(res, "state", "") in ("APPROVED", "COMMENTED", "CHANGES_REQUESTED")
+            state = getattr(res, "state", "")
+            if event == "APPROVE" and state == "APPROVED" and \
+                    get_settings().github.auto_resolve_own_threads_on_approval:
+                self._resolve_own_threads_on_approval()
+            return state in ("APPROVED", "COMMENTED", "CHANGES_REQUESTED")
         except Exception as e:
             get_logger().exception(f"Failed to create {event} review, error: {e}")
             return False

@@ -378,6 +378,7 @@ See [GitHub](../installation/github.md#run-as-a-github-app).
 | `try_fix_invalid_inline_comments` | true |  |
 | `ignore_bot_pr` | true |  |
 | `publish_as_check_run` | false | when true, publish review/description output as GitHub Checks instead of PR comments |
+| `auto_resolve_own_threads_on_approval` | false | When true, resolve the bot's own unresolved review threads after an APPROVED review; human-authored threads are never touched |
 
 
 ## `[github_action_config]` {#github_action_config}
